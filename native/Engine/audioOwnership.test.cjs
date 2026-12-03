@@ -13,6 +13,7 @@ function fixture(ids = [1, 2], permission = () => 1) {
   const addon = {
     openAudioReceiver(...args) {
       const id = ids.shift()
+      if (!id) return null
       callbacks.push(sample => args.at(-1)(id, sample))
       return {streamId: id, dataPort: 6000 + id, controlPort: 7000 + id}
     },
@@ -30,7 +31,7 @@ function fixture(ids = [1, 2], permission = () => 1) {
     vm.runInNewContext(fs.readFileSync(path.join(engine, file), 'utf8'), {
       module, exports: module.exports, Buffer, __dirname: engine,
       process: {env: {MACPLAY_RESOURCES: '/fixture'}, arch: 'arm64', hrtime: process.hrtime},
-      clearInterval, setImmediate,
+      clearInterval, clearTimeout, setImmediate,
       console: {log() {}, warn() {}},
       require(id) {
         if (id in dependencies) return dependencies[id]
@@ -48,18 +49,19 @@ function fixture(ids = [1, 2], permission = () => 1) {
   const {CpStack} = load('protocol/cpStack.js', {
     '../media': media,
     '../ProjectionEnums': require(path.join(engine, 'ProjectionEnums.js')),
+    './peripheralChannel': require(path.join(engine, 'protocol/peripheralChannel.js')),
     './crypto': require(path.join(engine, 'protocol/crypto.js'))
   })
-  async function connect(peerHost, microphone = false) {
+  async function connect(peerHost, microphone = false, {recorded = true, fields = {}} = {}) {
     const stack = new CpStack({mfi: {}, audioInputDevice: () => routes.input, audioDevice: () => routes.output})
-    const session = {pairVerify: {sharedSecret: Buffer.alloc(32)}, peerHost, audioMeta: []}
-    stack._liveSession = session
+    const session = {pairVerify: {sharedSecret: Buffer.alloc(32)}, peerHost, audioMeta: [], recordResponseSent: recorded}
+    if (recorded) stack._liveSession = session
     let active = 0
     stack.on('audio-active', (_profile, value) => { if (value) active++ })
     await stack._setupAudio({
       streamConnectionID: 42, audioType: microphone ? 'speechRecognition' : 'media',
       audioFormat: microphone ? 0x10000000 : 0x800000,
-      dataPort: microphone ? 9000 : 0
+      dataPort: microphone ? 9000 : 0, ...fields
     }, session, 100)
     return {stack, session, meta: session.audioMeta[0], get active() { return active }}
   }
@@ -120,6 +122,40 @@ test('stop or a retired session ignores a first packet before socket cleanup fin
   assert.equal(f.microphones.length, 0)
 })
 
+test('first RTP sets the clock before RECORD but starts the microphone only after RECORD', async () => {
+  const f = fixture()
+  const speech = await f.connect('192.0.2.1', true, {recorded: false, fields: {framesPerPacket: 40}})
+  f.callbacks[0](1200)
+  assert.equal(speech.meta.origin.firstSample, 1200)
+  assert.equal(speech.active, 0)
+  assert.equal(f.microphones.length, 0)
+  speech.stack._liveSession = speech.session
+  speech.session.recordResponseSent = true
+  speech.stack._activateAudioOrigins(speech.session)
+  speech.stack._activateAudioOrigins(speech.session)
+  await turn()
+  assert.equal(speech.active, 1)
+  assert.equal(f.microphones.length, 1)
+  assert.equal(f.microphones[0][6], 40, 'preserves the negotiated 2.5ms sample count at 16kHz')
+})
+
+test('invalid microphone parameters do not trigger permissions or break downlink', async () => {
+  let permissions = 0
+  const f = fixture([1, 2], () => {permissions++; return 1})
+  const badPort = await f.connect('192.0.2.1', true, {fields: {dataPort: 65536}})
+  const badFrame = await f.connect('192.0.2.2', true, {fields: {framesPerPacket: 1}})
+  f.callbacks[0](1200)
+  f.callbacks[1](2400)
+  await turn()
+  assert.equal(badPort.active, 1)
+  assert.equal(badFrame.active, 1)
+  assert.equal(permissions, 0)
+})
+
+test('audio init failure reports the receiver failure without calling an obsolete host', async () => {
+  const f = fixture([])
+  await assert.rejects(f.connect('192.0.2.1'), /audio receiver could not open/)
+})
 
 test('live microphone routing keeps the encrypted sender and its media clock', async () => {
   const f = fixture()

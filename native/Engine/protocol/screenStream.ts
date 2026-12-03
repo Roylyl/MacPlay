@@ -21,18 +21,19 @@ const MAX_BODY = 8 * 1024 * 1024
 
 export class ScreenStream extends EventEmitter {
   private _server: net.Server | null = null
+  private _socket: net.Socket | null = null
   private _counter = 0n
 
-  constructor(private readonly key: Buffer) {
+  constructor(private readonly key: Buffer, private readonly peerHost?: string) {
     super()
   }
 
   /** Listen on an ephemeral port and return it once bound. */
-  listen(): Promise<number> {
+  listen(host?: string): Promise<number> {
     return new Promise((resolve, reject) => {
       const server = net.createServer((sock) => this._onConnection(sock))
       server.on('error', reject)
-      server.listen({ port: 0, host: '::', ipv6Only: false }, () => {
+      server.listen({ port: 0, host: host || '::', ipv6Only: !!host }, () => {
         const addr = server.address()
         this._server = server
         resolve(typeof addr === 'object' && addr ? addr.port : 0)
@@ -43,12 +44,19 @@ export class ScreenStream extends EventEmitter {
   stop(): void {
     this._server?.close()
     this._server = null
+    this._socket?.destroy()
+    this._socket = null
   }
 
   private _onConnection(sock: net.Socket): void {
+    const normalize = (host: string) => host.split('%')[0].replace(/^::ffff:/i, '').toLowerCase()
+    if (this.peerHost && normalize(sock.remoteAddress || '') !== normalize(this.peerHost)) { sock.destroy(); return }
+    this._socket?.destroy()
+    this._socket = sock
     console.log(`[cpScreen] video data connection from ${sock.remoteAddress}:${sock.remotePort}`)
     let acc = Buffer.alloc(0)
     sock.on('data', (chunk: Buffer) => {
+      if (this._socket !== sock) return
       acc = Buffer.concat([acc, chunk])
       for (;;) {
         if (acc.length < HEADER_LEN) break
@@ -70,7 +78,10 @@ export class ScreenStream extends EventEmitter {
       }
     })
     sock.on('error', (err) => console.warn(`[cpScreen] socket error: ${err.message}`))
-    sock.on('close', () => console.log('[cpScreen] video data connection closed'))
+    sock.on('close', () => {
+      if (this._socket === sock) this._socket = null
+      console.log('[cpScreen] video data connection closed')
+    })
   }
 
   private _onMessage(header: Buffer, body: Buffer): void {

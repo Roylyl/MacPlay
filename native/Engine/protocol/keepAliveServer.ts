@@ -5,12 +5,12 @@ export class KeepAliveServer {
   constructor(private peerHost='') {}
   private _sock: dgram.Socket | null = null
 
-  listen(): Promise<number> {
+  listen(host?: string): Promise<number> {
     return new Promise((resolve, reject) => {
-      const sock = dgram.createSocket({ type: 'udp6', ipv6Only: false })
+      const sock = dgram.createSocket({ type: 'udp6', ipv6Only: !!host })
       sock.on('error', reject)
       sock.on('message', (msg, peer) => {if(msg.length && peer.address.replace(/^::ffff:/,'').split('%')[0]===this.peerHost.replace(/^::ffff:/,'').split('%')[0])this.lastActivityNs=process.hrtime.bigint()})
-      sock.bind(0, '::', () => {
+      sock.bind(0, host || '::', () => {
         this._sock = sock
         resolve(sock.address().port)
       })

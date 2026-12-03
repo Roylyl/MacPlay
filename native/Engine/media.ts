@@ -25,49 +25,59 @@ let windowHandle: Buffer | undefined
 let player: any, aspect=16/9
 let videoGeneration=0, firstFramePending=false, presented=false
 const receivers=new Map<number,object>()
-let currentReceiver:number|undefined, configuration:{codec:string;atom:Buffer}|undefined
+type VideoCodec = 'h264' | 'h265'
+let currentReceiver:number|undefined, configuration:{codec:VideoCodec;atom:Buffer}|undefined
 let health:VideoHealth|undefined, softwareDecoder=false, failedVideo=false
-let requestVideoKey:(()=>void)|undefined, failVideo:((reason:string)=>void)|undefined
+let requestVideoKey:(()=>void)|undefined, failVideo:((reason:string,failedDecoder?:VideoCodec)=>void)|undefined
 let lastHealthPoll=0,lastStatsAt=0,lastReceived=0,lastDecoded=0,retiredDecoded=0
 export let onVideo: (()=>void)|undefined
-export function setVideoCallback(callback:()=>void, ratio:number) { onVideo=callback; aspect=ratio }
-export function setVideoRecoveryCallbacks(requestKey:()=>void,failed:(reason:string)=>void) {requestVideoKey=requestKey;failVideo=failed}
+let onVideoRecovery: (()=>void)|undefined
+export function setVideoCallback(callback:()=>void, ratio:number, recovering?:()=>void) {
+ onVideo=callback;aspect=ratio;onVideoRecovery=recovering
+}
+export function setVideoRecoveryCallbacks(requestKey:()=>void,failed:(reason:string,failedDecoder?:VideoCodec)=>void) {requestVideoKey=requestKey;failVideo=failed}
 
-function failCurrentVideo(reason:string) {
+function failCurrentVideo(reason:string,decoderFailure=false) {
  if(failedVideo)return
  failedVideo=true
  console.log(JSON.stringify({stage:'video-recovery-failed',reason}))
- failVideo?.(reason)
+ failVideo?.(reason,decoderFailure?configuration?.codec:undefined)
 }
 
 function createVideoPlayer(recovery=false):boolean {
  if(!configuration||currentReceiver===undefined||failedVideo)return false
+ addon.macplaySetVideoInputReady?.(false)
+ if(presented)onVideoRecovery?.()
  videoGeneration++;firstFramePending=true
  if(player){retiredDecoded+=Number(addon.decodedVideoStatistics(player).decodedFrames)||0;addon.stop(player);player=undefined}
  // A rebuilt decoder cannot safely consume delta frames left from the old GOP.
  if(recovery)addon.restartVideoFeed(currentReceiver)
  const handle=windowHandle ?? (windowHandle=addon.macplayPrepareVideoWindow(aspect))
  player=addon.createPlayer(configuration.codec,handle,configuration.atom,currentReceiver,softwareDecoder)
- if(!player){failCurrentVideo('无法创建CarPlay视频解码器');return false}
+ if(!player){failCurrentVideo('无法创建CarPlay视频解码器',true);return false}
  const receiver:number[]=addon.videoReceiverStatistics(currentReceiver)
  health?.decoderStarted(receiver[0]||0)
  addon.start(player);addon.setContentRegion(player,0,0,aspect*1000,1000,aspect*1000,1000)
  return true
 }
 
-export function openScreenReceiver(id:number,key:Buffer):number {
+export function openScreenReceiver(id:number,key:Buffer,bindHost?:string,peerHost?:string):number {
  const token={};receivers.set(id,token)
- currentReceiver=id;configuration=undefined;health=new VideoHealth();softwareDecoder=false;failedVideo=false
- lastHealthPoll=0;lastStatsAt=Date.now();lastReceived=0;lastDecoded=0;retiredDecoded=0
- return addon.openVideoReceiver(id,key,(codec:number,atom:Buffer)=>{
-  if(receivers.get(id)!==token||currentReceiver!==id||failedVideo)return
-  configuration={codec:codec===1?'h265':'h264',atom}
-  createVideoPlayer()
- })
+ try {
+  const port=addon.openVideoReceiver(id,key,(codec:number,atom:Buffer)=>{
+   if(receivers.get(id)!==token||currentReceiver!==id||failedVideo)return
+   configuration={codec:codec===1?'h265':'h264',atom}
+   createVideoPlayer()
+  },bindHost,peerHost)
+  currentReceiver=id;configuration=undefined;health=new VideoHealth();softwareDecoder=false;failedVideo=false
+  lastHealthPoll=0;lastStatsAt=Date.now();lastReceived=0;lastDecoded=0;retiredDecoded=0
+  return port
+ } catch(error) {receivers.delete(id);throw error}
 }
 export function closeScreenReceiver(id:number) {
  receivers.delete(id);addon.closeVideoReceiver(id)
  if(currentReceiver!==id)return
+ addon.macplaySetVideoInputReady?.(false)
  currentReceiver=undefined;health=undefined;configuration=undefined;videoGeneration++;firstFramePending=false;presented=false
  if(player){addon.stop(player);player=null} addon.macplayCloseVideoWindow();windowHandle=undefined
 }
@@ -76,7 +86,7 @@ export function openAudioReceiver(key:Buffer,o:any,started?:(id:number,sample:nu
  // replace its media-clock or microphone owner. Also reject callbacks already
  // queued on the JS thread before close, including after a native ID is reused.
  const token = {}
- const receiver = addon.openAudioReceiver(key,o.codec,o.payloadType,o.clockRate,o.channels,o.latencyMs,o.realtime,o.device,(id:number,sample:number)=>{
+ const receiver = addon.openAudioReceiver(key,o.codec,o.payloadType,o.clockRate,o.channels,o.latencyMs,o.realtime,o.device,o.bindAddress,o.peerAddress,(id:number,sample:number)=>{
   if(audioReceivers.get(id)!==token)return
   started?.(id,sample)
  })
@@ -92,15 +102,15 @@ export async function openMicUplink(key:Buffer,o:any,current:()=>boolean):Promis
   return null
  }
  if(!current())return null
- return addon.openMicUplink(key,o.codec,o.payloadType,o.sampleRate,o.channels,o.bitrate,o.frameMs,o.port,o.phone,o.device)
+ return addon.openMicUplink(key,o.codec,o.payloadType,o.sampleRate,o.channels,o.bitrate,o.samples,o.port,o.phone,o.device,o.bindAddress)
 }
 export function closeMicUplink(id:number){addon.closeMicUplink(id)}
 
 // Called from the main-thread event pump. Decoder buffers are observed on the
 // decoder output pad, never inferred from codec configuration or TCP packets.
-export function pollVideoReady() {
+export function pollVideoReady(canPresent=true) {
  pollVideoHealth()
- if(!player||!firstFramePending||failedVideo)return
+ if(!canPresent||!player||!firstFramePending||failedVideo)return
  const generation=videoGeneration, current=player
  const [width,height]:number[]=addon.decodedVideoSize(current)
  if(width<=0||height<=0||generation!==videoGeneration||current!==player)return
@@ -108,6 +118,7 @@ export function pollVideoReady() {
  addon.setContentRegion(player,0,0,width,height,width,height)
  if(!presented){addon.macplayWindowHandle(aspect);presented=true}
  else addon.macplayPrepareVideoWindow(aspect)
+ addon.macplaySetVideoInputReady?.(true)
  console.log(JSON.stringify({stage:'first-decoded-frame',width,height}))
  onVideo?.()
 }
@@ -120,7 +131,7 @@ function pollVideoHealth() {
  const decoded=player?addon.decodedVideoStatistics(player):{decodedFrames:0,errors:0,width:0,height:0,decoder:''}
  const action=health.sample({receivedFrames:receiver[0],decodedFrames:decoded.decodedFrames,errors:decoded.errors,
   connected:receiver[2]===1,disconnects:receiver[4],lastDisconnectFrames:receiver[5]})
- if(action.failure){failCurrentVideo(action.failure);return}
+ if(action.failure){failCurrentVideo(action.failure,action.decoderFailure);return}
  if(action.rebuild&&configuration){
   if(action.software&&addon.probeCodecs()[configuration.codec]?.sw)softwareDecoder=true
   console.log(JSON.stringify({stage:'video-recovery',reason:action.rebuild,software:softwareDecoder,recoveries:health.recoveries}))

@@ -2,6 +2,7 @@
 //! decrypts it, livi-audio-player plays it, the feed registry addresses it.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -25,6 +26,7 @@ struct Sink {
 impl AudioSink for Sink {
     fn on_started(&mut self, first_sample: u32) {
         if self.retired.load(Ordering::Acquire){return}
+        eprintln!("[cp_audio] first packet id={} sample={first_sample}", self.out.id);
         (self.on_started)(self.out.id, first_sample);
     }
 
@@ -58,8 +60,14 @@ fn ears() -> &'static Mutex<HashMap<u32, Ear>> {
 
 /// Builds the pipeline for this stream and binds its two ports. Returns the id the caller
 /// addresses it by, plus the data and control port for the SETUP reply.
-pub fn open(cfg: &AudioConfig, key: [u8; 32], on_started: StartedCb) -> Option<(u32, u16, u16)> {
-    let player = AudioPlayer::new(cfg)?;
+pub fn open(
+    cfg: &AudioConfig,
+    key: [u8; 32],
+    address: Option<SocketAddr>,
+    peer: Option<SocketAddr>,
+    on_started: StartedCb,
+) -> Result<(u32, u16, u16), String> {
+    let player = AudioPlayer::new(cfg).ok_or("audio playback pipeline could not be created")?;
     player.start();
     let out = feed::register_audio(player);
 
@@ -68,13 +76,12 @@ pub fn open(cfg: &AudioConfig, key: [u8; 32], on_started: StartedCb) -> Option<(
     let rejected=Arc::new(AtomicU64::new(0));
     let stream = AudioStream::new(key, Box::new(Sink { out: out.clone(), on_started,retired:retired.clone(),forwarded:forwarded.clone(),rejected:rejected.clone() }));
     let stats=stream.stats();
-    let (recv, data_port, control_port) = match AudioReceiver::new(stream) {
+    let (recv, data_port, control_port) = match AudioReceiver::bind(stream, address, peer) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("[cp_audio] cannot listen: {e}");
             out.player.stop();
             feed::unregister_audio(out.id);
-            return None;
+            return Err(format!("audio UDP setup: {e}"));
         }
     };
     ears().lock().unwrap_or_else(|e| e.into_inner()).insert(out.id, Ear{_receiver:recv,stats,retired,forwarded,rejected,
@@ -82,7 +89,7 @@ pub fn open(cfg: &AudioConfig, key: [u8; 32], on_started: StartedCb) -> Option<(
         sample_rate:cfg.clock_rate,channels:cfg.channels,latency_ms:cfg.latency_ms,realtime:cfg.realtime});
     eprintln!("[cp_audio] stream 0x{:x} open ({:?})", out.id, cfg.codec);
     eprintln!("[cp_audio] id={} rate={} channels={} dataPort={} controlPort={} latencyMs={}",out.id,cfg.clock_rate,cfg.channels,data_port,control_port,cfg.latency_ms);
-    Some((out.id, data_port, control_port))
+    Ok((out.id, data_port, control_port))
 }
 
 pub fn set_active(id: u32, on: bool) {
@@ -102,9 +109,20 @@ pub fn set_device(id:u32,device:Option<&str>)->bool {
 }
 
 pub fn close(id: u32) {
-    eprintln!("[cp_audio] stream 0x{id:x} close");
     let ear=ears().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-    if let Some(ear)=ear {ear.retired.store(true,Ordering::Release);drop(ear);}
+    if let Some(ear)=ear {
+        ear.retired.store(true,Ordering::Release);
+        drop(ear._receiver);
+        let player = feed::audio_out(id).map(|out| out.player.statistics()).unwrap_or_default();
+        eprintln!(
+            "[cp_audio] stream 0x{id:x} close codec={} packets={} authenticated={} invalid={} authErrors={} forwarded={} rejected={} decodedBuffers={} pipelineErrors={}",
+            ear.codec,
+            ear.stats.packets.load(Ordering::Relaxed), ear.stats.decrypted.load(Ordering::Relaxed),
+            ear.stats.invalid.load(Ordering::Relaxed), ear.stats.authentication_errors.load(Ordering::Relaxed),
+            ear.forwarded.load(Ordering::Relaxed), ear.rejected.load(Ordering::Relaxed),
+            player.decoded_buffers, player.pipeline_errors
+        );
+    }
     if let Some(out) = feed::audio_out(id) {
         out.player.stop();
     }

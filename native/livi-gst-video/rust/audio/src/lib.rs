@@ -386,10 +386,14 @@ mod wire {
     }
 }
 
+pub mod socket_address;
+
 pub mod receiver {
+    use super::socket_address::same_host;
     use super::AudioStream;
     use socket2::{Domain, Protocol, Socket, Type};
-    use std::net::UdpSocket;
+    use std::io::{Error, ErrorKind};
+    use std::net::{SocketAddr, UdpSocket};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::thread::JoinHandle;
@@ -399,6 +403,10 @@ pub mod receiver {
     /// A receive blocks at most this long, so the thread notices shutdown.
     const POLL: Duration = Duration::from_millis(200);
 
+    fn transient(error: &Error) -> bool {
+        matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted)
+    }
+
     /// The two UDP ports one audio stream is set up with: RTP on the data port, RTCP on
     /// the control port, each read on its own thread.
     pub struct AudioReceiver {
@@ -406,11 +414,13 @@ pub mod receiver {
         threads: Vec<JoinHandle<()>>,
     }
 
-    fn bind_any_port() -> std::io::Result<UdpSocket> {
-        let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-        // dual stack: the phone may reach us over either family
-        socket.set_only_v6(false)?;
-        socket.bind(&"[::]:0".parse::<std::net::SocketAddr>().unwrap().into())?;
+    fn bind_port(address: Option<SocketAddr>) -> std::io::Result<UdpSocket> {
+        let bind = address.unwrap_or(SocketAddr::from(([0u16; 8], 0)));
+        let socket = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
+        if address.is_none() {
+            socket.set_only_v6(false)?;
+        }
+        socket.bind(&bind.into())?;
         let sock: UdpSocket = socket.into();
         sock.set_read_timeout(Some(POLL))?;
         Ok(sock)
@@ -419,39 +429,62 @@ pub mod receiver {
     impl AudioReceiver {
         /// Binds both ports and answers with them for the SETUP reply.
         pub fn new(stream: AudioStream) -> std::io::Result<(Self, u16, u16)> {
-            let data = bind_any_port()?;
-            let control = bind_any_port()?;
+            Self::bind(stream, None, None)
+        }
+
+        pub fn bind(
+            stream: AudioStream,
+            address: Option<SocketAddr>,
+            peer: Option<SocketAddr>,
+        ) -> std::io::Result<(Self, u16, u16)> {
+            let data = bind_port(address)?;
+            let control = bind_port(address)?;
             let data_port = data.local_addr()?.port();
             let control_port = control.local_addr()?.port();
 
             let stop = Arc::new(AtomicBool::new(false));
-            let mut threads = Vec::new();
+            let mut receiver = Self { stop: stop.clone(), threads: Vec::new() };
 
             let data_stop = stop.clone();
-            threads.push(
+            receiver.threads.push(
                 std::thread::Builder::new().name("cp-audio-rx".into()).spawn(move || {
                     set_realtime();
                     let mut stream = stream;
                     let mut buf = [0u8; DATAGRAM];
                     while !data_stop.load(Ordering::Relaxed) {
-                        if let Ok(n) = data.recv(&mut buf) {
-                            stream.push(&buf[..n]);
+                        match data.recv_from(&mut buf) {
+                            Ok((n, sender)) if peer.is_none_or(|expected| same_host(expected, sender)) => {
+                                stream.push(&buf[..n])
+                            }
+                            Ok(_) => {}
+                            Err(error) if transient(&error) => {}
+                            Err(error) => {
+                                eprintln!("[cp_audio_rx] UDP data receive error: {error}");
+                                break;
+                            }
                         }
                     }
                 })?,
             );
 
             let control_stop = stop.clone();
-            threads.push(
+            receiver.threads.push(
                 std::thread::Builder::new().name("cp-audio-rtcp".into()).spawn(move || {
                     let mut buf = [0u8; DATAGRAM];
                     while !control_stop.load(Ordering::Relaxed) {
-                        let _ = control.recv(&mut buf);
+                        match control.recv(&mut buf) {
+                            Ok(_) => {}
+                            Err(error) if transient(&error) => {}
+                            Err(error) => {
+                                eprintln!("[cp_audio_rx] UDP control receive error: {error}");
+                                break;
+                            }
+                        }
                     }
                 })?,
             );
 
-            Ok((Self { stop, threads }, data_port, control_port))
+            Ok((receiver, data_port, control_port))
         }
     }
 

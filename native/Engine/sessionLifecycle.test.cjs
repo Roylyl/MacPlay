@@ -22,6 +22,12 @@ function fixture(clock=process.hrtime.bigint,network){
   if(id.startsWith('node:'))return require(id);
   if(id==='../media')return media;
   if(id==='./bplist')return plist;
+  if(id==='./peripheralChannel'||id==='./hid'||id==='./rtspMessage')return require(path.join(engine,'protocol',id.slice(2)+'.js'));
+  if(id==='./crypto')return {hkdfSha512:()=>Buffer.alloc(32)};
+  if(id==='./controlCipher')return {ControlCipher:class {
+   encrypt(body){return body}
+   decrypt(){throw new Error('Fixture rejected event encryption')}
+  }};
   if(id==='./pairSetup')return {PairSetup:class {}};
   if(id==='./pairVerify')return {PairVerify:class {}};
   return {};
@@ -33,15 +39,19 @@ function fixture(clock=process.hrtime.bigint,network){
    console:{log(){},warn(){}}});
  const stack=new module.exports.CpStack({mfi:{}});
  const session={audioMeta:[],screenNativeId:7,screenInProcess:true,
-  clusterScreenNativeId:null,screen:{stop(){}}};
+  clusterScreenNativeId:null,screen:{stop(){}},pendingIap:[],pendingIapBytes:0,
+  peerHost:'192.0.2.2',pairVerify:{verified:true},deviceAccepted:true,
+  setupResponse:{status:200},recordResponseSent:false};
  stack._liveSession=session;
  return {stack,session,closedVideo,closedAudio,closedMicrophones,setCounts:(value)=>{counts=value}};
 }
 const turn=()=>new Promise(resolve=>setImmediate(resolve));
 
 class Socket extends EventEmitter {
- remoteAddress='192.0.2.2';remotePort=1234;destroyed=false;
+ remoteAddress='192.0.2.2';remotePort=1234;destroyed=false;writable=true;writes=[];
  setKeepAlive(){}
+ write(data,done){this.writes.push({data,done});return true}
+ end(){this.writableEnded=true}
  destroy(){if(!this.destroyed){this.destroyed=true;setImmediate(()=>this.emit('close'))}}
 }
 
@@ -74,13 +84,18 @@ test('a replaced event socket cannot clear the new touch and media channel',asyn
  const network={createServer(callback){accept=callback;return {
   on(){},listen(options,ready){ready()},address(){return {port:1234}},close(){}
  }}};
- const {stack,session}=fixture(undefined,network);session.pairVerify={};
+ const {stack,session}=fixture(undefined,network);
  await stack._openEventChannel(session);
+ const unverified=new Socket()
+ accept(unverified)
+ assert.equal(unverified.destroyed,true,'missing shared key cannot take over the event channel')
+ session.pairVerify.sharedSecret=Buffer.alloc(32)
  const oldSocket=new Socket(),newSocket=new Socket();
  accept(oldSocket);accept(newSocket);await turn();
  assert.equal(oldSocket.destroyed,true);
  assert.equal(session.eventSock,newSocket);assert.equal(stack._active,session);
- newSocket.destroy();await turn();
+ newSocket.emit('data',Buffer.from('invalid event data'));await turn();
+ assert.equal(newSocket.destroyed,true);
  assert.equal(session.eventSock,null);assert.equal(stack._active,null);
 });
 
@@ -90,20 +105,28 @@ test('a TCP connection does not confirm a wireless handoff before RECORD',()=>{
  assert.equal(stack.hasVerifiedSession,false);
 });
 
-test('RECORD confirms a handoff only after authentication and device selection',async()=>{
- for(const [verified,accepted,expected] of [[false,false,false],[false,true,false],[true,false,false],[true,true,true]]) {
+test('RECORD confirms a handoff only after authentication, SETUP and the response write',async()=>{
+ for(const [verified,accepted,setup,expected] of [[false,false,false,false],[false,true,true,false],[true,false,true,false],[true,true,false,false],[true,true,true,true]]) {
   const {stack,session}=fixture();
-  session.pairVerify={verified};session.peerHost='192.0.2.2';
-  stack.deviceAccepted=accepted;stack._liveSession=null;
+  stack._liveSession=null;
+  const socket=new Socket()
+  stack.attachSocket(socket)
+  const attached=[...stack._sessionSock.keys()][0]
+  attached.pairVerify={verified}
+  attached.deviceAccepted=accepted
+  attached.setupResponse=setup ? {status:200} : undefined
   stack._openIapMessageRelay=()=>{};
   const observed=[];
   stack.on('session-active',()=>observed.push(stack.hasVerifiedSession));
-  const response=await stack._handle({method:'RECORD',path:'/',body:Buffer.alloc(0)},session);
-  assert.equal(response.status,200,'the handoff guard does not change RTSP compatibility');
-  assert.deepEqual(observed,[expected]);
-  session.ended=true;
+  socket.emit('data',Buffer.from('RECORD / RTSP/1.0\r\nCSeq: 1\r\n\r\n'))
+  await turn()
+  assert.match(socket.writes[0].data.toString(),expected ? /RTSP\/1.0 200/ : /RTSP\/1.0 403/)
+  assert.equal(stack.hasVerifiedSession,false)
+  socket.writes[0].done?.()
+  assert.deepEqual(observed,expected ? [true] : []);
+  attached.ended=true;
   assert.equal(stack.hasVerifiedSession,false,'an ended session cannot lock the handoff');
-  session.ended=false;stack.stop();
+  attached.ended=false;stack.stop();
   assert.equal(stack.hasVerifiedSession,false,'stopping clears the confirmed session');
  }
 });
@@ -116,13 +139,22 @@ test('CarPlay host application button requests the main window',()=>{
 });
 
 test('session teardown ends reception even if the control socket remains open',async()=>{
- const {stack,session,closedVideo}=fixture();let ended=0;
+ const {stack}=fixture();let ended=0;
+ const socket=new Socket()
+ stack.attachSocket(socket)
+ const session=[...stack._sessionSock.keys()][0]
+ session.pairVerify={verified:true}
+ session.recordResponseSent=true
+ stack._liveSession=session
  stack.on('session-ended',()=>ended++);
- const result=stack._handleTeardown({body:Buffer.alloc(0)},session);
- assert.equal(result.status,200);assert.deepEqual(closedVideo,[7]);
+ socket.emit('data',Buffer.from('TEARDOWN / RTSP/1.0\r\nCSeq: 2\r\n\r\n'))
+ await turn()
+ assert.match(socket.writes[0].data.toString(),/RTSP\/1.0 200/)
+ assert.equal(session.ended,true)
  assert.equal(ended,0,'allow the RTSP response to be written first');
- await turn();assert.equal(ended,1);assert.equal(stack._liveSession,null);
- stack._handleTeardown({body:Buffer.alloc(0)},session);
+ socket.writes[0].done()
+ assert.equal(ended,1);assert.equal(stack._liveSession,null);
+ socket.destroy()
  await turn();assert.equal(ended,1,'a repeated teardown does not repeat disconnect');
 });
 

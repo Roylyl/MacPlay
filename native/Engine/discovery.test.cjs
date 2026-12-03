@@ -6,7 +6,7 @@ const record = (name, type, data, ttl = 120) => ({name, type, data, ttl});
 const ipv4 = {address:'192.0.2.2', family:'IPv4', internal:false, mac:'02:00:00:00:00:01', netmask:'255.255.255.0', cidr:'192.0.2.2/24'};
 const ipv6 = {address:'fe80::1', family:'IPv6', scopeid:12, internal:false, mac:ipv4.mac, netmask:'ffff:ffff:ffff:ffff::', cidr:'fe80::1/64'};
 
-function harness(t, addresses = [ipv4, ipv6]) {
+function harness(t, addresses = [ipv4, ipv6], scope) {
  const sockets = [], connections = [], messages = [], scheduled = new Map();
  let clock = 10000, authenticated = true;
  class Multicast extends EventEmitter {
@@ -27,7 +27,7 @@ function harness(t, addresses = [ipv4, ipv6]) {
   connect:options => { const socket = new Connection(options); connections.push(socket); return socket; },
   setTimeout:(callback, delay) => { const token = {}; scheduled.set(token, {callback, delay}); return token; },
   clearTimeout:token => scheduled.delete(token)
- });
+ }, scope);
  t.after(() => discovery.destroy());
  sockets.forEach(socket => socket.emit('ready'));
  return {
@@ -100,6 +100,13 @@ test('validates scope and uses wildcard IPv4 binding with an explicit multicast 
  h.receive([record(instance, 'SRV', {target:host, port:7000}), record(host, 'AAAA', 'fe80::2')]);
  assert.equal(h.connections.length, 0);
  assert.ok(h.messages.some(value => value.includes('作用域无效')));
+});
+
+test('IPv6 multicast uses the selected interface name while control probes keep the numeric scope', t => {
+ const h = harness(t, [ipv4, {...ipv6, address:'fe80::1%12'}]);
+ assert.deepEqual(h.sockets.map(socket => socket.options.interface), [ipv4.address, 'fe80::1%WLAN']);
+ h.receive([record(instance, 'SRV', {target:host, port:7000}), record(host, 'AAAA', 'fe80::2')]);
+ assert.deepEqual(h.connections[0].options, {host:'fe80::2%12', port:7000, localAddress:'fe80::1%12'});
 });
 
 test('diagnostics expose bounded stages/error codes and coalesce repeated warnings', t => {
@@ -195,3 +202,13 @@ test('network connection cancels in-flight probes and cannot send after connect 
  assert.equal(probe.destroyed,true);assert.equal(probe.writes.length,0)
  h.advance(60000);assert.equal(h.connections.length,1)
 })
+
+test('USB discovery advertises and probes only the bound link-local address', t => {
+ let ready = 0;
+ const h = harness(t, [ipv4, ipv6, {...ipv6,address:'fe80::9'}], {address:'fe80::9',ready:()=>ready++});
+ assert.equal(ready,1);
+ assert.deepEqual(h.sockets.map(socket=>socket.options.interface),['fe80::9%WLAN']);
+ assert.deepEqual(h.sockets[0].responses[0].answers.filter(record=>['A','AAAA'].includes(record.type)).map(record=>record.data),['fe80::9']);
+ h.receive([record(instance,'SRV',{target:host,port:7000}),record(host,'A','192.0.2.3'),record(host,'AAAA','fe80::2')]);
+ assert.equal(h.connections[0].options.localAddress,'fe80::9%12');
+});

@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -13,6 +13,7 @@ use livi_video_nal::CpCodec;
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::feed;
+use livi_audio_stream::socket_address::{same_host, scoped_address};
 
 /// Reports the stream's configuration record, which the main process needs to build the plane.
 pub type ConfigCb = Box<dyn Fn(CpCodec, Vec<u8>) + Send + 'static>;
@@ -91,21 +92,25 @@ pub fn statistics(id: u32) -> Vec<f64> {
         r.last_disconnect_frames.load(Ordering::Relaxed) as f64]
 }
 
-/// Dual stack: the phone may reach us over either family.
-fn listen_any_port() -> std::io::Result<TcpListener> {
-    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
-    socket.set_only_v6(false)?;
+/// Wireless allows either family. A wired plane uses its dedicated USB address.
+fn listen_port(bind: Option<SocketAddr>) -> std::io::Result<TcpListener> {
+    let addr = bind.unwrap_or_else(|| "[::]:0".parse().unwrap());
+    let domain = Domain::for_address(addr);
+    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    if addr.is_ipv6() { socket.set_only_v6(bind.is_some())?; }
     socket.set_reuse_address(true)?;
-    socket.bind(&"[::]:0".parse::<std::net::SocketAddr>().unwrap().into())?;
+    socket.bind(&addr.into())?;
     socket.listen(1)?;
     Ok(socket.into())
 }
 
 /// Binds a port for this plane's stream and serves it until `close`. Returns the port.
-pub fn open(id: u32, key: [u8; 32], on_config: ConfigCb) -> std::io::Result<u16> {
+pub fn open(id: u32, key: [u8; 32], bind: Option<&str>, peer: Option<&str>, on_config: ConfigCb) -> std::io::Result<u16> {
+    let bind = bind.map(|host| scoped_address(host, 0)).transpose()?;
+    let peer = peer.map(|host| scoped_address(host, 0)).transpose()?;
     close(id);
     feed::forget_stream(id);
-    let listener = listen_any_port()?;
+    let listener = listen_port(bind)?;
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
 
@@ -118,10 +123,11 @@ pub fn open(id: u32, key: [u8; 32], on_config: ConfigCb) -> std::io::Result<u16>
             ScreenStream::new(key, Box::new(Sink { id, receiver: receiver.clone(), on_config, reported: None }));
         let mut chunk = vec![0u8; 65536];
         while !receiver.stop.load(Ordering::Relaxed) {
-            let Ok((client, _)) = listener.accept() else {
+            let Ok((client, remote)) = listener.accept() else {
                 std::thread::sleep(IDLE);
                 continue;
             };
+            if peer.is_some_and(|phone| !same_host(phone, remote)) { continue; }
             let _ = client.set_nodelay(true);
             // The accepted socket inherits the listener's nonblocking flag; the read blocks with a
             // timeout.

@@ -72,12 +72,12 @@ export class TimingSync {
   private _synced = false
 
   /** Bind a dual-stack UDP port for timing and return it. */
-  listen(): Promise<number> {
+  listen(host?: string): Promise<number> {
     return new Promise((resolve, reject) => {
-      const sock = dgram.createSocket({ type: 'udp6', ipv6Only: false })
+      const sock = dgram.createSocket({ type: 'udp6', ipv6Only: !!host })
       sock.on('error', reject)
       sock.on('message', (msg, rinfo) => this._onMessage(msg, rinfo))
-      sock.bind(0, '::', () => {
+      sock.bind(0, host || '::', () => {
         this._sock = sock
         resolve(sock.address().port)
       })
@@ -133,7 +133,7 @@ export class TimingSync {
       msg.copy(resp, 8, 24, 32) // request ntpTransmit -> response ntpOriginate
       writeNtp(resp, 16, this.syncedNtp()) // T2 receive
       writeNtp(resp, 24, this.syncedNtp()) // T3 transmit
-      this._sock?.send(resp, rinfo.port, rinfo.address)
+      this._sock?.send(resp, rinfo.port, rinfo.address.includes('%') ? rinfo.address : this._peerHost)
       return
     }
 

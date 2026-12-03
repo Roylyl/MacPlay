@@ -403,15 +403,21 @@ async fn run_accessory_session<C: ControlChannel, A: AsyncAuth>(
     mut vehicle: VehicleFeed,
     bootstrap: bool,
 ) {
-    if let Err(e) = run_identification(&mut ch, &id, cp.transport).await {
-        let _ = events.send(BringupEvent::Failed(e.to_string())).await;
-        return;
-    }
-    let _ = events.send(BringupEvent::Identified).await;
-
-    if let Err(e) = run_auth(&mut ch, &mut auth).await {
-        let _ = events.send(BringupEvent::Failed(e.to_string())).await;
-        return;
+    let handshake = async {
+        run_identification(&mut ch, &id, cp.transport).await?;
+        let _ = events.send(BringupEvent::Identified).await;
+        run_auth(&mut ch, &mut auth).await
+    };
+    match tokio::time::timeout(Duration::from_secs(45), handshake).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            let _ = events.send(BringupEvent::Failed(error.to_string())).await;
+            return;
+        }
+        Err(_) => {
+            let _ = events.send(BringupEvent::Failed("accessory identification or authentication timed out".into())).await;
+            return;
+        }
     }
     let _ = events.send(BringupEvent::Authenticated).await;
 

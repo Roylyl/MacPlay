@@ -25,6 +25,9 @@ export interface RtspResponse {
 }
 
 const HEADER_END = Buffer.from('\r\n\r\n')
+const MAX_HEADER_BYTES = 64 * 1024
+const MAX_BODY_BYTES = 8 * 1024 * 1024
+const MAX_REQUESTS_PER_BATCH = 512
 
 /**
  * Parse as many complete messages as are buffered. Returns the parsed messages
@@ -36,24 +39,38 @@ export function parseMessages(buf: Buffer): { messages: RtspRequest[]; rest: Buf
 
   while (offset < buf.length) {
     const headerEnd = buf.indexOf(HEADER_END, offset)
-    if (headerEnd === -1) break
+    if ((headerEnd < 0 ? buf.length : headerEnd) - offset > MAX_HEADER_BYTES) {
+      throw new Error('RTSP header exceeds size limit')
+    }
+    if (headerEnd < 0) break
 
     const headerText = buf.toString('ascii', offset, headerEnd)
     const lines = headerText.split('\r\n')
     const requestLine = lines.shift() as string
     const [method, path, protocol] = requestLine.split(' ')
 
-    const headers: Record<string, string> = {}
+    const headers: Record<string, string> = Object.create(null)
     for (const line of lines) {
       const idx = line.indexOf(':')
       if (idx === -1) continue
-      headers[line.slice(0, idx).trim().toLowerCase()] = line.slice(idx + 1).trim()
+      const key = line.slice(0, idx).trim().toLowerCase()
+      const value = line.slice(idx + 1).trim()
+      if (key === 'content-length' && headers[key] !== undefined && headers[key] !== value) {
+        throw new Error('Conflicting RTSP content lengths')
+      }
+      headers[key] = value
     }
 
     const bodyStart = headerEnd + HEADER_END.length
-    const contentLength = Number.parseInt(headers['content-length'] ?? '0', 10) || 0
+    const rawLength = headers['content-length'] ?? '0'
+    if (!/^\d+$/.test(rawLength)) throw new Error('Invalid RTSP content length')
+    const contentLength = Number(rawLength)
+    if (!Number.isSafeInteger(contentLength) || contentLength > MAX_BODY_BYTES) {
+      throw new Error('RTSP body exceeds size limit')
+    }
     const bodyEnd = bodyStart + contentLength
     if (bodyEnd > buf.length) break // body not fully received yet
+    if (messages.length >= MAX_REQUESTS_PER_BATCH) throw new Error('Too many RTSP messages in one batch')
 
     messages.push({
       method,
@@ -71,6 +88,7 @@ export function parseMessages(buf: Buffer): { messages: RtspRequest[]; rest: Buf
 const STATUS_TEXT: Record<number, string> = {
   200: 'OK',
   400: 'Bad Request',
+  403: 'Forbidden',
   404: 'Not Found',
   500: 'Internal Server Error'
 }

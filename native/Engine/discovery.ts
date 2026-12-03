@@ -32,6 +32,7 @@ type Dependencies = {
  clearTimeout?: typeof clearTimeout
 }
 type Attempt = {state:'pending'|'responded'|'failed'; retryAt:number; attempt:number}
+type Scope = {address:string; ready:()=>void}
 
 export class Discovery {
  private sockets:any[] = []
@@ -50,10 +51,11 @@ export class Discovery {
  private now:() => number
 
  constructor(private iface:string, private identity:{deviceId:string; pk:string; pi:string; btMac:string},
-  private targetBt:string, private allowed:() => boolean, private status:(s:string) => void, private deps:Dependencies = {}) {
+  private targetBt:string, private allowed:() => boolean, private status:(s:string) => void,
+  private deps:Dependencies = {}, private scope?:Scope) {
   this.interfaces = deps.interfaces || os.networkInterfaces
   this.now = deps.now || Date.now
-  const addresses = (this.interfaces()[iface] || []).filter(a => !a.internal)
+  const addresses = this.addresses()
   const host = 'macplay-' + identity.pi.toLowerCase() + '.local', fqdn = 'MacPlay._airplay._tcp.local'
   const txt = {deviceid:identity.deviceId, features:'0x44540380,0x61', flags:'0x4', model:'MacPlay', srcvers:'950.7.1', protovers:'1.1', pi:identity.pi, pk:identity.pk}
   this.records = [
@@ -69,11 +71,13 @@ export class Discovery {
     if (family === 'IPv6' && addresses.some(a => a.family === 'IPv6' && linkLocal(a.address))) this.diagnostic('invalid-scope', 'IPv6作用域无效')
     continue
    }
-   const source = family === 'IPv6' ? address.address.split('%')[0] + '%' + interfaceScope(address.address, address.scopeid) : address.address
+   // On macOS, dgram's outgoing IPv6 multicast scope takes an interface name.
+   // Keep the numeric scope for the separate TCP control probe.
+   const multicastInterface = family === 'IPv6' ? address.address.split('%')[0] + '%' + this.iface : address.address
    try {
     // Wildcard reception permits multicast packets; membership and outbound
     // multicast remain explicitly limited to the selected interface.
-    const socket = (deps.mdns || mdns)({type:family === 'IPv6' ? 'udp6' : 'udp4', ip:family === 'IPv6' ? 'ff02::fb' : '224.0.0.251', interface:source, bind:family === 'IPv6' ? '::' : '0.0.0.0', reuseAddr:true})
+    const socket = (deps.mdns || mdns)({type:family === 'IPv6' ? 'udp6' : 'udp4', ip:family === 'IPv6' ? 'ff02::fb' : '224.0.0.251', interface:multicastInterface, bind:family === 'IPv6' ? '::' : '0.0.0.0', reuseAddr:true})
     this.sockets.push(socket)
     socket.on('error', (error:any) => this.diagnostic('socket-' + family + '-' + this.errorCode(error), family + '套接字错误/' + this.errorCode(error)))
     socket.on('warning', (error:any) => this.diagnostic('warning-' + family + '-' + this.errorCode(error), family + '多播警告/' + this.errorCode(error)))
@@ -82,6 +86,7 @@ export class Discovery {
      this.diagnostic('ready-' + family, family + '发现接口已就绪')
      this.respond(socket, this.records)
      this.query(CONTROL_SERVICE, 'PTR')
+     this.scope?.ready()
     })
     socket.on('query', (packet:any) => {
      if (Array.isArray(packet.questions) && packet.questions.some((question:any) => typeof question.name === 'string' && this.records.some(record => normalName(record.name) === normalName(question.name)))) this.respond(socket, this.records)
@@ -94,6 +99,12 @@ export class Discovery {
   if (!this.sockets.length) status('所选接口的Bonjour广播无法启动')
   this.interval = setInterval(() => { if(this.allowed())this.announce(); this.query(CONTROL_SERVICE, 'PTR'); this.resolve() }, QUERY_INTERVAL)
   this.interval.unref()
+ }
+
+ private addresses() {
+  const addresses=(this.interfaces()[this.iface] || []).filter(a=>!a.internal)
+  if(!this.scope)return addresses
+  return addresses.filter(a=>a.family==='IPv6' && a.address.split('%')[0]===this.scope!.address)
  }
 
  announce() {
@@ -191,7 +202,7 @@ export class Discovery {
    const normalizeId = (value:string) => value.replace(/[^0-9a-f]/gi, '').toLowerCase()
    if (this.targetBt && id && normalizeId(id) !== normalizeId(this.targetBt)) { this.diagnostic('other-target', '忽略非所选设备的控制服务'); continue }
    if (!this.allowed()) continue
-   const localAddresses = (this.interfaces()[this.iface] || []).filter(address => !address.internal)
+   const localAddresses = this.addresses()
    const endpoints:{remote:string; source:string; ipv6:boolean; key:string; type:string}[] = []
    for (const record of addresses.slice(0, 16)) {
     const ipv6 = record.type === 'AAAA'
@@ -268,6 +279,7 @@ export class Discovery {
   socket.once('close', () => { this.connections.delete(socket); finish() })
  }
  networkConnected() {
+  for(const [key,attempt] of this.attempted)if(attempt.state==='pending')this.attempted.delete(key)
   for(const connection of this.connections)connection.destroy()
   for(const timer of this.timers)(this.deps.clearTimeout||clearTimeout)(timer)
   this.timers.clear()

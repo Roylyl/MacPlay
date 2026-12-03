@@ -6,6 +6,7 @@ import IOKit
 import IOBluetooth
 import Combine
 import Security
+import LocalAuthentication
 import CoreAudio
 import MediaPlayer
 import Darwin
@@ -30,6 +31,53 @@ struct DisplayChoice: Identifiable {
 }
 struct AudioChoice: Identifiable { let id: String; let name: String }
 
+private enum WiFiPasswordStore {
+    private static func item(_ ssid: String, allowInteraction: Bool) -> [String: Any] {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "com.roylyl.macplay.wifi-password",
+            kSecAttrAccount as String: ssid
+        ]
+        if !allowInteraction {
+            let context=LAContext()
+            context.interactionNotAllowed=true
+            query[kSecUseAuthenticationContext as String]=context
+        }
+        return query
+    }
+
+    static func read(_ ssid: String, allowInteraction: Bool = false) throws -> String? {
+        guard !ssid.isEmpty else {return nil}
+        var query = item(ssid, allowInteraction:allowInteraction)
+        query[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound {return nil}
+        guard status == errSecSuccess, let data=result as? Data, let password=String(data:data,encoding:.utf8) else {
+            throw NSError(domain:NSOSStatusErrorDomain, code:Int(status == errSecSuccess ? errSecDecode : status))
+        }
+        return password
+    }
+
+    static func write(_ password: String, for ssid: String) throws {
+        let query = item(ssid, allowInteraction:false)
+        if password.isEmpty {
+            let status = SecItemDelete(query as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else {throw NSError(domain:NSOSStatusErrorDomain,code:Int(status))}
+            return
+        }
+        if try read(ssid) == password {return}
+        let value = Data(password.utf8)
+        var status = SecItemUpdate(query as CFDictionary, [kSecValueData as String:value] as CFDictionary)
+        if status == errSecItemNotFound {
+            var attributes = query
+            attributes[kSecValueData as String] = value
+            status = SecItemAdd(attributes as CFDictionary, nil)
+            if status == errSecDuplicateItem {status = SecItemUpdate(query as CFDictionary, [kSecValueData as String:value] as CFDictionary)}
+        }
+        guard status == errSecSuccess else {throw NSError(domain:NSOSStatusErrorDomain,code:Int(status))}
+    }
+}
 
 struct PlaySettings: Codable, Equatable {
     var language: String? = nil
@@ -41,6 +89,7 @@ struct PlaySettings: Codable, Equatable {
     var inputDevice: String? = nil
     var outputDevice: String? = nil
     var callVolume: Double? = nil
+    var simulation: SimulationSettings? = nil
     var strictPixels: Bool? = nil
     var resolution = "1280x720"
     var width = 1280
@@ -72,9 +121,18 @@ struct PlaySettings: Codable, Equatable {
     var bluetoothMAC = ""
     var audioEnabled = true
     var volume = 1.0
+
+    func encodedForDisk() throws -> Data {
+        var sanitized = self
+        sanitized.password = ""
+        return try JSONEncoder().encode(sanitized)
+    }
 }
 
 @MainActor final class PlayModel: NSObject, ObservableObject, CLLocationManagerDelegate {
+    enum ReceiverState: String { case idle, waiting, connected, recovering }
+    @Published private(set) var receiverState: ReceiverState = .idle
+    let simulationControls = SimulationControls()
     @Published var settings = PlaySettings() {
         didSet {
             if networkInput(oldValue) != networkInput(settings) { networkInputRevision &+= 1 }
@@ -100,13 +158,15 @@ struct PlaySettings: Codable, Equatable {
     private var pendingSeekID: String?
     private var remoteTargets: [Any] = []
     @Published var status = "尚未启动接收"
-    @Published var detail = "连接iPhone后启动接收端。"
+    @Published var detail = ""
     @Published var frameRateFallbackNote = ""
     private var reconnectTimer:Timer?
     private var reconnectBackoff=ReconnectBackoff()
     private var reconnectCycle=false
     private var successfulSettings:PlaySettings?
     private var appliedSettings:PlaySettings?
+    private var receiverOffersHEVC=true
+    private var successfulReceiverOffersHEVC=true
     private var attemptID=""
     private var attemptStart=Date()
     private var logWrite:DispatchWorkItem?
@@ -118,7 +178,7 @@ struct PlaySettings: Codable, Equatable {
     @Published var logs = ""
     @Published var credentialsReady = false
     @Published var readingPassword = false
-    @Published var networkStatus = "尚未读取网络"
+    @Published var networkStatus = ""
     @Published var networkInterfaces: [NetworkInterfaceChoice] = []
     @Published var readingNetwork = false
     private var networkInputRevision: UInt64 = 0
@@ -126,6 +186,8 @@ struct PlaySettings: Codable, Equatable {
     private var networkInventoryError: String?
     private var wifiDetails: WiFiNetworkDetails?
     @Published var passwordStatus = ""
+    private var legacyWiFiPassword: (ssid: String, password: String)?
+    private var clearedWiFiPasswordSSID: String?
     @Published var phoneChoices: [PhoneChoice] = []
     @Published var usbDevices: [String] = []
     @Published var usbStage = "接收服务未启动"
@@ -139,6 +201,8 @@ struct PlaySettings: Codable, Equatable {
     var currentUSBIDs:Set<String> {connectedUSBIDs}
     private var automaticStartReady = false
     private var process: Process?
+    private var retiringReceiver: Task<Void, Never>?
+    private var terminating = false
     private var input: Pipe?
     private var output: Pipe?
     private var pending = Data()
@@ -149,9 +213,26 @@ struct PlaySettings: Codable, Equatable {
     var logURL: URL { directory.appendingPathComponent("MacPlay.log") }
     override init() {
         super.init()
+        simulationControls.send = { [weak self] message in
+            guard let self, self.running, self.input != nil,
+                  let data = try? JSONSerialization.data(withJSONObject: message),
+                  let line = String(data: data, encoding: .utf8) else { return false }
+            self.command(line)
+            return self.input != nil
+        }
         locationManager.delegate = self
         try? FileManager.default.createDirectory(at: authDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        if let data = try? Data(contentsOf: configURL), let decoded = try? JSONDecoder().decode(PlaySettings.self, from:data) { settings = decoded }
+        if let data = try? Data(contentsOf: configURL), let decoded = try? JSONDecoder().decode(PlaySettings.self, from:data) {
+            settings = decoded
+            if !decoded.password.isEmpty {
+                if !decoded.ssid.isEmpty {legacyWiFiPassword = (decoded.ssid,decoded.password)}
+                try? writePreferences(migrateLegacyPassword:true)
+            } else if let saved = try? WiFiPasswordStore.read(decoded.ssid) {
+                settings.password = saved
+            }
+        }
+        // The old session snapshot is disposable and can contain a plaintext password.
+        try? FileManager.default.removeItem(at:directory.appendingPathComponent("session-settings.json"))
         if settings.closeBehavior == nil {settings.closeBehavior = FileManager.default.fileExists(atPath:configURL.path) ? (settings.backgroundEnabled == true ? "background" : "quit") : "ask"}
         if settings.networkInterfaceMode == nil { settings.networkInterfaceMode = settings.wifiInterface == "en0" ? "auto" : "manual" }
         MacPlayLocalization.language=settings.language ?? "system"
@@ -298,10 +379,10 @@ struct PlaySettings: Codable, Equatable {
         successfulSettings?.volume=settings.volume;successfulSettings?.callVolume=settings.callVolume;successfulSettings?.audioEnabled=settings.audioEnabled
         let message:[String:Any]=["command":"audio","volume":settings.volume,"callVolume":settings.callVolume ?? 1,"enabled":settings.audioEnabled]
         if let data=try? JSONSerialization.data(withJSONObject:message),let line=String(data:data,encoding:.utf8){command(line)}
-        if let data=try? JSONEncoder().encode(settings){try? data.write(to:configURL,options:.atomic);try? FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:configURL.path)}
+        persistPreferences()
     }
     func showCarPlayWindow() {
-        guard let task=process,task.isRunning else {return}
+        guard receiverState == .connected,let task=process,task.isRunning else {return}
         MacPlayApplicationDelegate.shared?.prepareCarPlayPresentation()
         if let receiver=NSRunningApplication(processIdentifier:task.processIdentifier) {
             NSApp.yieldActivation(to:receiver)
@@ -318,9 +399,44 @@ struct PlaySettings: Codable, Equatable {
         }
     }
     func persistPreferences() {
-        guard let data=try? JSONEncoder().encode(settings) else {return}
-        try? data.write(to:configURL,options:.atomic)
-        try? FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:configURL.path)
+        try? writePreferences()
+    }
+    private func writePreferences(saveNetworkPassword: Bool = false, migrateLegacyPassword: Bool = false) throws {
+        if (saveNetworkPassword || migrateLegacyPassword),let legacy=legacyWiFiPassword {
+            do {
+                try WiFiPasswordStore.write(legacy.password,for:legacy.ssid)
+                legacyWiFiPassword=nil
+                passwordStatus=""
+            } catch {
+                // Keep the original file until the password exists in the Keychain.
+                passwordStatus="旧密码尚未迁移到钥匙串。请解锁钥匙串后重试。"
+            }
+        }
+        if saveNetworkPassword && settings.wireless &&
+            (!settings.password.isEmpty || clearedWiFiPasswordSSID==settings.ssid) {
+            do {
+                try WiFiPasswordStore.write(settings.password,for:settings.ssid)
+                if legacyWiFiPassword?.ssid==settings.ssid {legacyWiFiPassword=nil}
+                clearedWiFiPasswordSSID=nil
+            } catch {
+                passwordStatus="无法将Wi-Fi密码保存到钥匙串，本次连接仍可使用。"
+            }
+        }
+        guard legacyWiFiPassword==nil else {return}
+        try settings.encodedForDisk().write(to:configURL,options:.atomic)
+        try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:configURL.path)
+    }
+    func editNetworkPassword(_ password: String) {
+        clearedWiFiPasswordSSID = password.isEmpty ? settings.ssid : nil
+        settings.password = password
+    }
+    var simulationSettings: SimulationSettings {
+        get { settings.simulation ?? SimulationSettings() }
+        set {
+            settings.simulation = newValue
+            persistPreferences()
+            _ = simulationControls.send(newValue.receiverMessage)
+        }
     }
     func setLanguage(_ value:String) {
         guard ["system","zh-Hans","zh-Hant","en"].contains(value) else {return}
@@ -337,15 +453,17 @@ struct PlaySettings: Codable, Equatable {
     }
     func startForUSBIfNeeded(_ devices:Set<String>) {
         guard automaticStartReady,settings.autoStartUSB == true,!running,!preparingConnection,!reconnectCycle,!devices.isEmpty else {return}
-        let selected=settings.selectedPhone ?? settings.lastPhone
-        let preferred=phoneChoices.first(where:{$0.id==selected})
-        if settings.selectedPhone != nil,preferred?.usb == nil {return}
-        if let serial=preferred?.usb {
-            guard devices.contains(serial.replacingOccurrences(of:"-",with:"").lowercased()) else {return}
-        } else {
-            guard devices.count==1,let serial=devices.first,let phone=phoneChoices.first(where:{$0.usb?.replacingOccurrences(of:"-",with:"").lowercased()==serial}) else {return}
-            settings.selectedPhone=phone.id
+        let phone: PhoneChoice?
+        do {
+            phone=try USBPhoneSelection.resolve(choices:phoneChoices,selectedID:settings.selectedPhone,
+                                                lastID:settings.lastPhone,connectedIDs:connectedUSBIDs)
+        } catch USBPhoneSelection.Failure.ambiguous {
+            usbError="检测到多台USB连接的iPhone，请先选择要连接的设备。"
+            return
+        } catch {
+            return
         }
+        guard let serial=phone?.usb,devices.contains(serial.replacingOccurrences(of:"-",with:"").lowercased()) else {return}
         if displayLoading && (settings.strictPixels == true || settings.resolution=="native") {
             displayDeferredUSB.formUnion(devices)
             status="正在读取显示器参数…";detail="显示器检测完成后自动启动USB连接。"
@@ -515,7 +633,7 @@ struct PlaySettings: Codable, Equatable {
                     self.settings.wifiMAC=selected.hardwareAddress ?? ""
                     if !selected.wireless {
                         self.readingNetwork=false;self.wifiDetails=nil;self.settings.accessPointMAC=nil
-                        self.networkStatus=selected.ready ? "当前使用以太网。请填写iPhone所连Wi-Fi的SSID、密码和实际信道，并确保两端位于同一局域网。" : "所选以太网未连接或尚未获得网络地址。"
+                        self.networkStatus=selected.ready ? "请填写iPhone所连Wi-Fi的名称、密码和信道。" : "所选以太网未连接或尚未获得网络地址。"
                         return
                     }
                     self.queryWiFiDetails(selected.id,queryID:queryID,importAllowed:importAllowed,requestPermission:requestPermission)
@@ -542,16 +660,22 @@ struct PlaySettings: Codable, Equatable {
                     guard details.powered else {self.networkStatus="所选Wi-Fi未开启，请先开启Wi-Fi。";return}
                     if let ssid=details.ssid,!ssid.isEmpty {
                         guard importAllowed else {
-                            self.networkStatus=ssid == self.settings.ssid ? "当前Wi-Fi与连接配置一致。" : "当前Wi-Fi与连接配置不同，请读取当前网络或核对设置。"
+                            self.networkStatus=self.settings.ssid.isEmpty || ssid == self.settings.ssid ? "" : "当前Wi-Fi与连接配置不同，请读取当前网络或核对设置。"
                             return
                         }
                         guard self.acceptsNetworkRead(guardValue) else {self.networkStatus="网络设置已修改，未覆盖新填写的内容。";return}
-                        if self.settings.ssid != ssid {self.settings.password="";self.settings.accessPointOverride=nil;self.passwordStatus="网络已切换，请读取或填写当前网络密码。"}
+                        if self.settings.ssid != ssid {
+                            self.settings.password=(try? WiFiPasswordStore.read(ssid)) ?? ""
+                            self.settings.accessPointOverride=nil
+                            self.passwordStatus=self.settings.password.isEmpty ? "网络已切换，请读取或填写当前网络密码。" : ""
+                        }
                         self.settings.ssid=ssid;self.settings.accessPointMAC=details.bssid
                         if let channel=details.channel {self.settings.channel=channel}
                         self.networkStatus="已读取当前Wi-Fi名称和信道";self.networkRequestPending=false;self.networkPermissionGuard=nil
-                    } else {
+                    } else if requestPermission || importAllowed {
                         self.explainWiFiAccess(requestPermission:requestPermission && importAllowed && self.acceptsNetworkRead(guardValue))
+                    } else {
+                        self.networkStatus=""
                     }
                 }
             }
@@ -604,13 +728,20 @@ struct PlaySettings: Codable, Equatable {
                 }
                 defer { if let bytes {SecKeychainItemFreeContent(nil,bytes)} }
                 let password=bytes.flatMap {String(data:Data(bytes:$0,count:Int(length)),encoding:.utf8)}
+                if status == errSecItemNotFound {
+                    do {
+                        if let saved=try WiFiPasswordStore.read(ssid,allowInteraction:true) {return (errSecSuccess,saved)}
+                    } catch {
+                        return (OSStatus((error as NSError).code),nil)
+                    }
+                }
                 return (status,password)
             }.value
             readingPassword=false
             guard acceptsNetworkRead(guardValue) else {passwordStatus="网络设置已修改，未覆盖新填写的内容。";return}
             if result.0==errSecSuccess,let password=result.1,!password.isEmpty {
-                settings.password=password
-                passwordStatus="已读取保存的密码，点击“应用并重新连接”使用网络凭据。"
+                editNetworkPassword(password)
+                passwordStatus="已读取保存的密码"
             } else if result.0==errSecSuccess {
                 passwordStatus="钥匙串未返回可用密码，请手动填写。"
             } else if result.0==errSecItemNotFound {
@@ -688,7 +819,7 @@ struct PlaySettings: Codable, Equatable {
         connectedUSBIDs=serials
         let hadDeferredUSB = !displayDeferredUSB.isEmpty
         displayDeferredUSB.formIntersection(serials)
-        if hadDeferredUSB && displayDeferredUSB.isEmpty {status="尚未启动接收";detail="连接iPhone后启动接收端。"}
+        if hadDeferredUSB && displayDeferredUSB.isEmpty {status="尚未启动接收";detail=""}
         if changed && !running {usbError="";usbStage="接收服务未启动"}
         startForUSBIfNeeded(added)
     }
@@ -700,7 +831,7 @@ struct PlaySettings: Codable, Equatable {
         if let stage=value["usbStatus"] {usbStage=stage;usbError=""}
         if let error=value["usbError"] {usbError=error}
     }
-    func save() throws {
+    func save(saveNetworkPassword: Bool) throws {
         updateResolution()
         if (settings.strictPixels == true || settings.resolution == "native") && !exactDisplayAvailable {
             throw NSError(domain:"MacPlay",code:3,userInfo:[NSLocalizedDescriptionKey:"无法确认显示器物理参数，请刷新显示器或使用普通窗口模式。"])
@@ -732,8 +863,7 @@ struct PlaySettings: Codable, Equatable {
         if let phone,settings.wireless ? phone.bluetooth==nil : phone.usb==nil {
             throw NSError(domain:"MacPlay",code:4,userInfo:[NSLocalizedDescriptionKey:"所选iPhone缺少当前连接方式的设备记录，请选择已配对或USB接入的设备完成首次连接。"])
         }
-        let data=try JSONEncoder().encode(settings);try data.write(to:configURL,options:.atomic)
-        try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:configURL.path)
+        try writePreferences(saveNetworkPassword:saveNetworkPassword)
     }
     func setAutoReconnect(_ enabled:Bool) {
         settings.autoReconnect=enabled;persistPreferences()
@@ -744,7 +874,7 @@ struct PlaySettings: Codable, Equatable {
         reconnectTimer?.invalidate();reconnectTimer=nil;reconnectBackoff.reset();reconnectCycle=false;if clearSession {successfulSettings=nil}
     }
     private func scheduleReconnect() {
-        guard settings.autoReconnect == true,successfulSettings?.wireless == true,reconnectTimer==nil else {return}
+        guard settings.autoReconnect == true,successfulSettings?.wireless == true,reconnectTimer==nil,!preparingConnection,!terminating else {return}
         reconnectCycle=true
         let seconds=reconnectBackoff.nextDelay()
         let previousReason=status
@@ -757,7 +887,7 @@ struct PlaySettings: Codable, Equatable {
                 self.refreshUSB()
                 let draft=self.settings
                 self.settings=config;self.settings.autoReconnect=true
-                self.start(isAutomatic:true)
+                self.start(isAutomatic:true,offersHEVC:self.successfulReceiverOffersHEVC)
                 self.settings=draft
                 self.persistPreferences()
             }
@@ -788,8 +918,9 @@ struct PlaySettings: Codable, Equatable {
         if running {networkStatus=message;detail=message}
         else {status=title;detail=message}
     }
-    func start(isFallback:Bool=false,isAutomatic:Bool=false) {
-        if !settings.wireless {launchStart(isFallback:isFallback,isAutomatic:isAutomatic);return}
+    func start(isFallback:Bool=false,isAutomatic:Bool=false,offersHEVC:Bool=true) {
+        guard !terminating else {return}
+        if !settings.wireless {launchStart(isFallback:isFallback,isAutomatic:isAutomatic,offersHEVC:offersHEVC);return}
         if !isFallback && !isAutomatic {cancelReconnect(clearSession:false)}
         startRequest &+= 1
         let request=startRequest,snapshot=settings
@@ -807,6 +938,7 @@ struct PlaySettings: Codable, Equatable {
                 guard !isAutomatic || self.settings.autoReconnect == true else {return}
                 var current=self.settings
                 current.autoReconnect=snapshot.autoReconnect
+                current.simulation=snapshot.simulation
                 guard isFallback || isAutomatic || current == snapshot else {self.networkStatus="设置已修改，请重新启动接收。";return}
                 switch result {
                 case .failure:
@@ -818,6 +950,7 @@ struct PlaySettings: Codable, Equatable {
                     }
                     var prepared=snapshot
                     prepared.autoReconnect=self.settings.autoReconnect
+                    prepared.simulation=self.settings.simulation
                     if isFallback || isAutomatic {
                         prepared.inputDevice=self.settings.inputDevice;prepared.outputDevice=self.settings.outputDevice
                         prepared.volume=self.settings.volume;prepared.callVolume=self.settings.callVolume;prepared.audioEnabled=self.settings.audioEnabled
@@ -830,15 +963,15 @@ struct PlaySettings: Codable, Equatable {
                             if let channel=details.channel {prepared.channel=channel}
                         }
                     }
-                    self.networkStatus="连接网络检查完成"
+                    self.networkStatus=""
                     let draft=self.settings;self.settings=prepared
-                    self.launchStart(isFallback:isFallback,isAutomatic:isAutomatic)
+                    self.launchStart(isFallback:isFallback,isAutomatic:isAutomatic,offersHEVC:offersHEVC)
                     if isFallback || isAutomatic {self.settings=draft;self.persistPreferences()}
                 }
             }
         }
     }
-    private func launchStart(isFallback:Bool=false,isAutomatic:Bool=false) {
+    private func launchStart(isFallback:Bool,isAutomatic:Bool,offersHEVC:Bool) {
         if !isFallback && !isAutomatic {cancelReconnect(clearSession:false)}
         defer {if !running && reconnectCycle {scheduleReconnect()}}
 
@@ -870,20 +1003,50 @@ struct PlaySettings: Codable, Equatable {
             }
         }
         do {
-            try save()
-            stop(restoreMain:false,preserveReconnect:isFallback || isAutomatic)
-            appliedSettings=settings;mediaStatistics=[:];logRedactor=DiagnosticRedactor.Stream()
+            try save(saveNetworkPassword:!isFallback && !isAutomatic)
+        } catch {
+            reportStartProblem("启动失败",error.localizedDescription)
+            return
+        }
+        let config=settings
+        stop(restoreMain:false,preserveReconnect:isFallback || isAutomatic)
+        guard let retirement=retiringReceiver else {launchReceiver(config,offersHEVC:offersHEVC);return}
+        let request=startRequest
+        preparingConnection=true
+        status="正在启动接收服务";detail=""
+        Task { [weak self] in
+            await retirement.value
+            guard let self,self.startRequest==request,!self.terminating else {return}
+            self.preparingConnection=false
+            var current=config
+            current.audioEnabled=self.settings.audioEnabled
+            current.inputDevice=self.settings.inputDevice;current.outputDevice=self.settings.outputDevice
+            current.volume=self.settings.volume;current.callVolume=self.settings.callVolume
+            self.launchReceiver(current,offersHEVC:offersHEVC)
+        }
+    }
+    private func launchReceiver(_ config: PlaySettings,offersHEVC:Bool) {
+        defer {if !running && reconnectCycle {scheduleReconnect()}}
+        do {
+            let credential=config.wireless ? try JSONEncoder().encode(config.password) : nil
+            if let credential,credential.count>1024 {
+                throw NSError(domain:"MacPlay",code:6,userInfo:[NSLocalizedDescriptionKey:"Wi-Fi密码长度无效。"])
+            }
+            appliedSettings=config;mediaStatistics=[:];logRedactor=DiagnosticRedactor.Stream()
             let sessionURL=directory.appendingPathComponent("session-settings.json")
-            try JSONEncoder().encode(settings).write(to:sessionURL,options:.atomic)
+            try config.encodedForDisk().write(to:sessionURL,options:.atomic)
             try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:sessionURL.path)
             attemptID=UUID().uuidString.prefix(8).description;attemptStart=Date()
-            appendDiagnostic("starting wireless=\(settings.wireless) interface=\(settings.wifiInterface) channel=\(settings.channel) video=\(settings.width)x\(settings.height) fps=\(settings.fps)")
+            appendDiagnostic("starting wireless=\(config.wireless) interface=\(config.wifiInterface) channel=\(config.channel) video=\(config.width)x\(config.height) fps=\(config.fps)")
             guard let resources=Bundle.main.resourceURL else {throw NSError(domain:"MacPlay",code:1,userInfo:[NSLocalizedDescriptionKey:"找不到应用资源目录"])}
             let task=Process();task.executableURL=resources.appendingPathComponent("runtime/MacPlayReceiver.app/Contents/MacOS/MacPlayReceiver");task.arguments=[resources.appendingPathComponent("engine/main.js").path]
             var environment=ProcessInfo.processInfo.environment;environment["MACPLAY_RESOURCES"]=resources.path;environment["MACPLAY_DATA"]=directory.path
             environment["MACPLAY_SETTINGS_PATH"]=sessionURL.path
+            environment["MACPLAY_PASSWORD_STDIN"]=config.wireless ? "1" : nil
+            environment["MACPLAY_VIDEO_CODEC"]=offersHEVC ? "h265" : "h264"
             environment["MACPLAY_ATTEMPT"]=attemptID
             environment["MACPLAY_LANGUAGE"]=MacPlayLocalization.effectiveLanguage
+            environment["MACPLAY_APP_VERSION"]=Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String
             let gstLibPath: String = {
                 #if arch(x86_64)
                 let x64Path = resources.appendingPathComponent("gstreamer/macos-x64/lib")
@@ -901,10 +1064,9 @@ struct PlaySettings: Codable, Equatable {
             environment["DYLD_LIBRARY_PATH"]=gstLibPath
             task.environment=environment
             let stdin=try ReceiverCommandPipe.make(),stdout=Pipe();task.standardInput=stdin;task.standardOutput=stdout;task.standardError=stdout
-            output=stdout;input=stdin;process=task
-            stdout.fileHandleForReading.readabilityHandler={ [weak self] handle in
+            stdout.fileHandleForReading.readabilityHandler={ [weak self, weak task] handle in
                 let data=handle.availableData
-                guard !data.isEmpty else {return}
+                guard !data.isEmpty,let task else {return}
                 Task { @MainActor in
                     guard self?.process === task else {return}
                     self?.consume(data)
@@ -913,38 +1075,102 @@ struct PlaySettings: Codable, Equatable {
             task.terminationHandler={ [weak self] task in Task { @MainActor in
                 guard self?.process === task else {return};self?.passiveDisconnect("接收进程已退出")
             }}
-            try task.run();running=true;usbStage="等待USB握手，请保持iPhone解锁";usbError="";status="正在启动接收服务";detail=settings.wireless ? "准备蓝牙握手与共用Wi-Fi连接。" : "准备USB连接与配件认证。"
-        } catch {reportStartProblem("启动失败",error.localizedDescription)}
+            try task.run()
+            output=stdout;input=stdin;process=task
+            receiverOffersHEVC=offersHEVC
+            if let credential {
+                try ReceiverCommandPipe.write(String(decoding:credential,as:UTF8.self),to:stdin)
+            }
+            running=true;usbStage="等待USB握手，请保持iPhone解锁";usbError="";status="正在启动接收服务";detail=""
+            receiverState = .waiting
+            _ = simulationControls.send(simulationSettings.receiverMessage)
+        } catch {
+            if process != nil {stop(restoreMain:false,preserveReconnect:true)}
+            reportStartProblem("启动失败",error.localizedDescription)
+        }
     }
     func stop(restoreMain:Bool=true,preserveReconnect:Bool=false) {
+        simulationControls.disconnected()
+        receiverState = .idle
         startRequest &+= 1;preparingConnection=false
         displayDeferredUSB.removeAll()
         if !preserveReconnect {cancelReconnect()}
+        let retiredOutput=output
         if let task=process,task.isRunning {
-            // Give the receiver time to close its window and USB/Bluetooth helpers
-            // before starting another receiver on the same ports.
             command("stop")
-            let deadline=Date().addingTimeInterval(2)
-            while task.isRunning && Date()<deadline {Thread.sleep(forTimeInterval:0.01)}
-            if task.isRunning {kill(task.processIdentifier,SIGKILL)}
-            task.waitUntilExit()
+            // Drain the old receiver while it shuts down. Its output is ignored
+            // once process is cleared, and the next receiver waits for exit.
+            retiringReceiver=Task { [weak self] in
+                await Task.detached(priority:.userInitiated) {
+                    let clock=ContinuousClock()
+                    let deadline=clock.now.advanced(by:.seconds(2))
+                    while task.isRunning && clock.now<deadline {
+                        try? await Task.sleep(for:.milliseconds(20))
+                    }
+                    if task.isRunning {kill(task.processIdentifier,SIGKILL)}
+                    task.waitUntilExit()
+                }.value
+                retiredOutput?.fileHandleForReading.readabilityHandler=nil
+                self?.retiringReceiver=nil
+            }
+        } else {
+            retiredOutput?.fileHandleForReading.readabilityHandler=nil
         }
-        output?.fileHandleForReading.readabilityHandler=nil;process=nil;input=nil;output=nil;running=false;pending.removeAll()
-        status="接收已停止";detail="可以调整设置后重新启动。"
+        process=nil;input=nil;output=nil;running=false;pending.removeAll()
+        status="接收已停止";detail="可以重新启动接收。"
         usbStage="接收服务未启动";usbError=""
         mediaStatistics=[:];clearNowPlaying();if restoreMain {page = .connection;showMainWindow()}
+    }
+    func finishReceivingBeforeQuit(_ reply: @escaping @MainActor () -> Void) -> Bool {
+        terminating=true
+        stop(restoreMain:false)
+        guard let retirement=retiringReceiver else {return false}
+        Task {
+            await retirement.value
+            reply()
+        }
+        return true
+    }
+    private func retryVideo(fps:Int,offersHEVC:Bool,note:String) {
+        guard running,!fallbackQueued,let failedTask=process,var config=appliedSettings else {return}
+        fallbackQueued=true
+        let request=startRequest
+        config.fps=fps
+        Task { @MainActor [weak self] in
+            guard let self,self.process === failedTask,self.startRequest==request else {return}
+            let draft=self.settings
+            self.settings=config
+            self.frameRateFallbackNote += self.frameRateFallbackNote.isEmpty ? note : "\n"+note
+            self.start(isFallback:true,offersHEVC:offersHEVC)
+            self.settings=draft;self.persistPreferences()
+        }
     }
     func consume(_ data:Data) {
         pending.append(data)
         while let newline=pending.firstIndex(of:0x0a) {
             let line=String(decoding:pending[..<newline],as:UTF8.self);pending.removeSubrange(...newline)
             if let eventData=line.data(using:.utf8),let event=(try? JSONSerialization.jsonObject(with:eventData)) as? [String:Any] {
+                if let type = event["type"] as? String {
+                    switch type {
+                    case "peripheral-state", "peripheral-result", "knob-wheel-motion":
+                        simulationControls.receive(event)
+                        continue
+                    case "receiver-state":
+                        if let value = event["state"] as? String, let next = ReceiverState(rawValue: value) {
+                            receiverState = next
+                        }
+                        continue
+                    default: break
+                    }
+                }
                 if event["type"] as? String == "videoStatistics" {mediaStatistics["video"]=event;continue}
                 if event["type"] as? String == "audioStatistics" {mediaStatistics["audio"]=event["streams"] ?? [];continue}
                 if let kind=event["type"] as? String,kind=="seekResult" {publishNowPlaying(event);continue}
                 if let kind=event["type"] as? String,kind=="nowplaying" || kind=="albumart" {continue}
                 if event["showCarPlay"] as? Bool == true {
+                    receiverState = .connected
                     successfulSettings=appliedSettings;reconnectBackoff.reset();reconnectCycle=false
+                    successfulReceiverOffersHEVC=receiverOffersHEVC
                     reconnectTimer?.invalidate();reconnectTimer=nil
                     showCarPlayWindow();continue
                 }
@@ -957,21 +1183,12 @@ struct PlaySettings: Codable, Equatable {
             }
             if let data=line.data(using:.utf8),let value=(try? JSONSerialization.jsonObject(with:data)) as? [String:String] {
                 if let message=value["status"] {status=message;detail=value["detail"] ?? ""}
-                if let nextText=value["fallbackFps"],let next=Int(nextText),running,!fallbackQueued,
-                   (appliedSettings?.fps==120 && next==90 || appliedSettings?.fps==90 && next==60) {
-                    fallbackQueued=true
-                    let failedTask=process
-                    let previous=appliedSettings?.fps ?? settings.fps
-                    Task { @MainActor [weak self] in
-                        guard let self,self.running,self.process === failedTask,self.appliedSettings?.fps==previous else {return}
-                        let draft=self.settings
-                        self.settings=self.appliedSettings ?? self.settings
-                        self.settings.fps=next
-                        let note="\(previous)fps协商未启动视频，已改用\(next)fps重连。"
-                        self.frameRateFallbackNote += self.frameRateFallbackNote.isEmpty ? note : "\n"+note
-                        self.start(isFallback:true)
-                        self.settings=draft;self.persistPreferences()
-                    }
+                if value["fallbackCodec"]=="h264",receiverOffersHEVC,let fps=appliedSettings?.fps {
+                    retryVideo(fps:fps,offersHEVC:false,note:"H.265解码失败，正在改用H.264重连。")
+                }
+                if let nextText=value["fallbackFps"],let next=Int(nextText),let previous=appliedSettings?.fps,
+                   (previous==120 && next==90 || previous==90 && next==60) {
+                    retryVideo(fps:next,offersHEVC:receiverOffersHEVC,note:"\(previous)fps协商未启动视频，已改用\(next)fps重连。")
                 }
                 if let deviceId=value["connectedPhone"],!deviceId.isEmpty {
                     if metadataFeed==nil {
@@ -993,7 +1210,7 @@ struct PlaySettings: Codable, Equatable {
                     settings.phones=known;settings.lastPhone=bt
                     if settings.selectedPhone != nil {settings.selectedPhone=bt}
                     refreshUSB()
-                    if let encoded=try? JSONEncoder().encode(settings){try? encoded.write(to:configURL,options:.atomic);try? FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:configURL.path)}
+                    persistPreferences()
                 }
                 readUSBEvent(value)
             }
@@ -1023,18 +1240,97 @@ struct PlaySettings: Codable, Equatable {
 }
 
 enum Page: String,CaseIterable,Identifiable {
-    case connection="连接",display="显示",audio="音频",about="关于",donation="捐赠"
+    case connection="连接",display="显示",audio="音频",simulation="模拟",about="关于",donation="捐赠"
     var id:String{rawValue}
-    var icon:String {switch self{case .connection:return "iphone.radiowaves.left.and.right";case .display:return "display";case .audio:return "speaker.wave.2";case .about:return "info.circle";case .donation:return "heart"}}
+    var icon: String {
+        switch self {
+        case .connection: return "iphone.radiowaves.left.and.right"
+        case .display: return "display"
+        case .audio: return "speaker.wave.2"
+        case .simulation: return "dial.medium"
+        case .about: return "info.circle"
+        case .donation: return "heart"
+        }
+    }
+}
+
+private struct SettingsDisclosureStyle: DisclosureGroupStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    configuration.isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(configuration.isExpanded ? 90 : 0))
+                        .frame(width: 8)
+                        .accessibilityHidden(true)
+                    configuration.label
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(Text(L(configuration.isExpanded ? "已展开" : "已收起")))
+            if configuration.isExpanded {
+                configuration.content
+                    .padding(.leading, 16)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
 }
 
 struct SettingsView: View {
     @ObservedObject var model:PlayModel
     @StateObject private var updates=MacPlayUpdates()
+    private var connectionIndicator: (String, Color) {
+        switch model.receiverState {
+        case .idle:
+            return model.receivingOrWaiting ? ("等待CarPlay连接", .orange) : ("未连接", .secondary)
+        case .waiting: return ("等待CarPlay连接", .orange)
+        case .connected: return ("CarPlay已连接", .green)
+        case .recovering: return ("正在恢复画面", .orange)
+        }
+    }
+    private func devicePicker(usb: Bool) -> some View {
+        let choices = model.phoneChoices.filter { usb ? $0.usb != nil : $0.bluetooth != nil }
+        return Picker(L(usb ? "USB设备" : "iPhone"), selection: Binding(
+            get: { model.settings.selectedPhone ?? "auto" },
+            set: { model.settings.selectedPhone = $0 == "auto" ? nil : $0 }
+        )) {
+            Text(L("自动（上次连接的iPhone）")).tag("auto")
+            ForEach(choices) { phone in
+                let identity = usb ? phone.usb : phone.bluetooth
+                let suffix = String((identity ?? phone.id).suffix(5))
+                let attached = phone.usb.map {
+                    model.currentUSBIDs.contains($0.replacingOccurrences(of: "-", with: "").lowercased())
+                } ?? false
+                Text(phone.name + "（" + suffix + "）" + (usb && !attached ? " · " + L("未连接") : ""))
+                    .tag(phone.id)
+            }
+            if let selected = model.settings.selectedPhone, !choices.contains(where: { $0.id == selected }) {
+                Text(L("当前选择不可用于此连接方式")).tag(selected).disabled(true)
+            }
+        }
+    }
     var body:some View {
         NavigationSplitView {
             List(Page.allCases,selection:$model.page){ item in Label(L(item.rawValue),systemImage:item.icon).tag(item) }
                 .navigationTitle("MacPlay").navigationSplitViewColumnWidth(min:150,ideal:165,max:200)
+                .safeAreaInset(edge: .bottom) {
+                    let (label, color) = connectionIndicator
+                    HStack(spacing: 7) {
+                        Circle().fill(color).frame(width: 7, height: 7).accessibilityHidden(true)
+                        Text(L(label)).font(.caption).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14).padding(.vertical, 12)
+                }
         } detail: {
             VStack(spacing:0) {
                 Form {
@@ -1042,18 +1338,23 @@ struct SettingsView: View {
                     case .connection:
                         Section(L("接收端")) {
                             LabeledContent(L("状态"),value:L(model.status))
-                            Text(L(model.detail)).foregroundStyle(.secondary).font(.callout).textSelection(.enabled)
-                            Picker(L("iPhone"),selection:Binding(get:{model.settings.selectedPhone ?? "auto"},set:{model.settings.selectedPhone=$0=="auto" ? nil : $0})) {
-                                Text(L("自动（上次连接的iPhone）")).tag("auto")
-                                ForEach(model.phoneChoices){phone in Text(phone.name+"（"+String(phone.id.suffix(5))+"）").tag(phone.id)}
+                            if !model.detail.isEmpty {
+                                Text(L(model.detail)).foregroundStyle(.secondary).font(.callout).textSelection(.enabled)
+                            } else if model.settings.wireless && model.status == "尚未启动接收" {
+                                Text(L("配置无线网络后启动接收。")).font(.callout).foregroundStyle(.secondary)
                             }
-                            Button(L("刷新iPhone列表")){model.refreshUSB()}
-                            Text(L("自动模式优先连接上次成功显示画面的iPhone。切换设备后点击“应用并重新连接”。")).font(.callout).foregroundStyle(.secondary)
+                            if model.settings.wireless {
+                                devicePicker(usb: false)
+                                Button(L("刷新iPhone列表")) { model.refreshUSB() }
+                                Text(L("自动模式优先使用上次成功显示画面的iPhone。")).font(.callout).foregroundStyle(.secondary)
+                            }
                             Picker(L("连接方式"),selection:$model.settings.wireless) {
                                 Text(L("有线CarPlay")).tag(false)
                                 Text(L("无线CarPlay")).tag(true)
                             }.pickerStyle(.segmented)
-                            Text(L(model.settings.wireless ? "通过蓝牙配对后使用共用Wi-Fi连接。" : "通过USB数据线连接，无需填写Wi-Fi信息。")).foregroundStyle(.secondary)
+                            if model.settings.wireless {
+                                Text(L("通过蓝牙配对后使用Wi-Fi连接。")).font(.callout).foregroundStyle(.secondary)
+                            }
                         }
                         Section(L("应用")) {
                             Picker(L("语言"),selection:Binding(get:{model.settings.language ?? "system"},set:{model.setLanguage($0)})) {
@@ -1069,32 +1370,40 @@ struct SettingsView: View {
                                 Text(L("退出MacPlay")).tag("quit")
                             }
                             Toggle(L("允许后台运行"),isOn:Binding(get:{model.settings.backgroundEnabled ?? false},set:{model.settings.backgroundEnabled=$0;MacPlayApplicationDelegate.shared?.preferencesChanged()}))
-                            Text(L("关闭主窗口后继续接收，可从菜单栏图标打开窗口或退出。自动启动需要MacPlay保持运行，并在iPhone上解锁和完成信任。")).font(.callout).foregroundStyle(.secondary)
                         }
                         if !model.settings.wireless {Section(L("USB直连")) {
-                            LabeledContent(L("设备"),value:L(model.usbStatus))
-                            if !model.usbDevices.isEmpty {LabeledContent(L("连接阶段"),value:L(model.usbError.isEmpty ? model.usbStage : model.usbError))}
-                            Button(L("刷新USB设备")){model.refreshUSB()}
-                            Text(L("连接数据线后点击“启动接收”，并在iPhone上解锁、确认信任。USB设备检测会自动刷新。")).foregroundStyle(.secondary)
+                            devicePicker(usb: true)
+                            HStack {
+                                let waitingForSession = model.running && model.receiverState == .waiting
+                                    && !model.usbDevices.isEmpty && model.usbError.isEmpty
+                                Text(L(waitingForSession ? model.usbStage : model.usbStatus))
+                                Spacer()
+                                Button(L("刷新USB设备")) { model.refreshUSB() }
+                            }
+                            if !model.usbError.isEmpty {
+                                Text(L(model.usbError)).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                            } else if model.usbDevices.isEmpty {
+                                Text(L("用数据线连接并解锁iPhone，首次连接时在手机上确认信任。"))
+                                    .font(.callout).foregroundStyle(.secondary)
+                            }
                         }}
                         if model.settings.wireless {
-                            Section(L("共用Wi-Fi")) {
+                            Section(L("无线网络")) {
                                 Toggle(L("无线连接被动断开时自动重连"),isOn:Binding(get:{model.settings.autoReconnect ?? false},set:{model.setAutoReconnect($0)}))
-                                Picker(L("网络接口模式"),selection:Binding(get:{model.settings.networkInterfaceMode ?? "auto"},set:{model.selectNetworkInterface($0 == "auto" ? nil : model.settings.wifiInterface)})) {
-                                    Text(L("自动选择（推荐）")).tag("auto")
-                                    Text(L("手动选择网卡（高级）")).tag("manual")
-                                }
-                                if model.settings.networkInterfaceMode == "manual" {
-                                    Picker(L("网络接口"),selection:Binding(get:{model.settings.wifiInterface},set:{model.selectNetworkInterface($0)})) {
+                                Text(L("仅在已有CarPlay连接被动断开后回连上次的iPhone。主动停止接收或断开连接时不重连。"))
+                                    .font(.callout).foregroundStyle(.secondary)
+                                TextField(L("网络名称（SSID）"),text:Binding(get:{model.settings.ssid},set:{if model.settings.ssid != $0 {model.settings.password="";model.settings.accessPointMAC=nil;model.settings.accessPointOverride=nil};model.settings.ssid=$0}))
+                                SecureField(L("网络密码"),text:Binding(get:{model.settings.password},set:model.editNetworkPassword))
+                                if let selected=model.selectedNetwork {LabeledContent(L("网络连接"),value:model.networkLabel(selected))}
+                                DisclosureGroup(L("手动选择网卡（高级）")) {
+                                    Picker(L("网络接口"),selection:Binding(get:{model.settings.networkInterfaceMode == "manual" ? model.settings.wifiInterface : ""},set:{model.selectNetworkInterface($0.isEmpty ? nil : $0)})) {
+                                        Text(L("自动选择（推荐）")).tag("")
                                         ForEach(model.networkInterfaces) {network in Text(model.networkLabel(network)).tag(network.id)}
-                                        if !model.networkInterfaces.contains(where:{$0.id == model.settings.wifiInterface}) {
+                                        if model.settings.networkInterfaceMode == "manual" && !model.networkInterfaces.contains(where:{$0.id == model.settings.wifiInterface}) {
                                             Text("\(model.settings.wifiInterface) · \(L("暂不可用"))").tag(model.settings.wifiInterface)
                                         }
                                     }
                                 }
-                                if let selected=model.selectedNetwork {LabeledContent(L("当前接口"),value:model.networkLabel(selected))}
-                                TextField(L("网络名称（SSID）"),text:Binding(get:{model.settings.ssid},set:{if model.settings.ssid != $0 {model.settings.password="";model.settings.accessPointMAC=nil;model.settings.accessPointOverride=nil};model.settings.ssid=$0}))
-                                SecureField(L("网络密码"),text:$model.settings.password)
                                 Stepper(L("信道：\(model.settings.channel)"),value:$model.settings.channel,in:1...196)
                                 DisclosureGroup(L("高级网络设置")) {
                                     TextField(L("接入点BSSID（可选）"),text:Binding(get:{model.settings.accessPointOverride ?? ""},set:{model.settings.accessPointOverride=$0}))
@@ -1105,20 +1414,24 @@ struct SettingsView: View {
                                     Button(L("打开定位设置")){NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices")!)}
                                     Button(L("打开蓝牙设置")){NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.BluetoothSettings")!)}
                                 }
-                                Text(L(model.networkStatus)).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                                if !model.networkStatus.isEmpty {
+                                    Text(L(model.networkStatus)).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                                }
                                 if !model.passwordStatus.isEmpty {Text(L(model.passwordStatus)).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)}
-                                Text(L("Mac与iPhone需位于同一局域网，并在两端确认蓝牙配对码。Mac使用以太网时，请手动填写iPhone所连Wi-Fi的SSID、共享密码和实际信道。802.1X企业Wi-Fi不支持此无线握手，请使用个人Wi-Fi、热点或USB。")).font(.callout).foregroundStyle(.secondary)
+                                Text(L("Mac与iPhone连接同一路由器，并完成蓝牙配对。访客网络、设备隔离和企业认证可能阻止连接。"))
+                                    .font(.callout).foregroundStyle(.secondary)
                             }
                         }
                     case .display:
                         Section(L("显示器")) {
-                            Picker(L("显示位置"),selection:Binding(get:{model.settings.displayID ?? model.displays.first?.id ?? 0},set:{model.selectDisplay($0)})) {
-                                ForEach(model.displays){Text($0.label).tag($0.id)}
+                            HStack {
+                                Picker(L("显示位置"),selection:Binding(get:{model.settings.displayID ?? model.displays.first?.id ?? 0},set:{model.selectDisplay($0)})) {
+                                    ForEach(model.displays){Text($0.label).tag($0.id)}
+                                }
+                                Spacer()
+                                Button(L("刷新显示器")) { model.refreshDisplays() }.disabled(model.displayLoading)
                             }
                             if let panel=model.displays.first(where:{$0.id==model.settings.displayID}) {Text(L(panel.details)).font(.callout).foregroundStyle(.secondary)}
-                            if !model.displayStatus.isEmpty {Text(L(model.displayStatus)).font(.callout).foregroundStyle(.secondary)}
-                            Button(L("刷新显示器")){model.refreshDisplays()}.disabled(model.displayLoading)
-                            Text(L("默认内建显示器；切换显示器后应用并重新连接。")).font(.callout).foregroundStyle(.secondary)
                         }
                         Section(L("视频分辨率")) {
                             Picker(L("分辨率"),selection:$model.settings.resolution) {
@@ -1131,12 +1444,12 @@ struct SettingsView: View {
                                 TextField(L("高度（像素）"),value:$model.settings.height,format:.number)
                             }
                             Toggle(L("严格按屏幕物理像素显示"),isOn:Binding(get:{model.settings.strictPixels ?? false},set:{model.settings.strictPixels=$0})).disabled(model.settings.resolution == "native" || (!model.exactDisplayAvailable && model.settings.strictPixels != true))
+                            if !model.displayStatus.isEmpty {Text(L(model.displayStatus)).font(.callout).foregroundStyle(.secondary)}
                             LabeledContent(L("请求像素"),value:"\(model.settings.width)×\(model.settings.height)")
-                            Text(L("原生像素模式全屏显示。关闭严格像素显示后，窗口适配屏幕并可等比例调整大小，不改变请求分辨率。")).font(.callout).foregroundStyle(.secondary)
                         }
                         Section(L("流畅度")) {
                             Picker(L("最高帧率"),selection:$model.settings.fps){ForEach([30,60,90,120],id:\.self){Text(L("\($0)fps")).tag($0)}}
-                            Text(L("高帧率为实验请求：120fps视频启动失败后尝试90fps，再失败则尝试60fps。")).font(.callout).foregroundStyle(.secondary)
+                            if !model.frameRateFallbackNote.isEmpty {Text(L(model.frameRateFallbackNote)).font(.callout).foregroundStyle(.secondary)}
                             DisclosureGroup(L("接收统计")) {
                                 LabeledContent(L("请求帧率"),value:"\(model.settings.fps)fps")
                                 LabeledContent(L("本次尝试"),value:"\(model.attemptedFPS)fps")
@@ -1144,8 +1457,8 @@ struct SettingsView: View {
                                 LabeledContent(L("解码输出"),value:model.statisticFPS("decodedFps"))
                                 LabeledContent(L("视频尺寸"),value:model.videoStatisticsText)
                             }
-                            if !model.frameRateFallbackNote.isEmpty {Text(L(model.frameRateFallbackNote)).font(.callout).foregroundStyle(.secondary)}
-                            Text(L("分辨率决定请求的视频尺寸。CarPlay内的“智能缩放显示”会影响实际输出，帧率为请求上限。")).font(.callout).foregroundStyle(.secondary)
+                            Text(L("CarPlay的“智能缩放显示”可能改变界面大小。"))
+                                .font(.callout).foregroundStyle(.secondary)
                         }
                     case .audio:
                         Section(L("CarPlay声音")) {
@@ -1154,21 +1467,30 @@ struct SettingsView: View {
                             LabeledContent(L("通话音量")){Slider(value:Binding(get:{model.settings.callVolume ?? 1},set:{model.settings.callVolume=$0;model.applyLiveAudio()}),in:0...1);Text(L("\(Int((model.settings.callVolume ?? 1)*100))%")).monospacedDigit().frame(width:42)}
                             Picker(L("输出设备"),selection:Binding(get:{model.settings.outputDevice ?? ""},set:{model.settings.outputDevice=$0;model.applyAudioDevices(inputChanged:false)})) {Text(L("系统默认设备")).tag("");ForEach(model.audioOutputs){Text($0.name).tag($0.id)}}
                             Picker(L("输入设备"),selection:Binding(get:{model.settings.inputDevice ?? ""},set:{model.settings.inputDevice=$0;model.applyAudioDevices(outputChanged:false)})) {Text(L("系统默认设备")).tag("");ForEach(model.audioInputs){Text($0.name).tag($0.id)}}
-                            Button(L("刷新设备")){model.audioHardwareChanged(inputChanged:true,outputChanged:true)}
                             LabeledContent(L("音频格式"),value:model.audioFormatText)
-                            Text(L("媒体与通话音量、输入输出设备实时生效。麦克风使用需要系统授权。")).font(.callout).foregroundStyle(.secondary)
+                            Button(L("刷新设备")){model.audioHardwareChanged(inputChanged:true,outputChanged:true)}
                         }
+                    case .simulation:
+                        MacPlaySimulationView(
+                            controls: model.simulationControls,
+                            settings: Binding(get: { model.simulationSettings }, set: { model.simulationSettings = $0 })
+                        )
                     case .about:
                         MacPlayAboutView(model:model,updates:updates)
                     case .donation:
                         MacPlayDonationView()
                     }
-                }.formStyle(.grouped)
+                }
+                .formStyle(.grouped)
+                .disclosureGroupStyle(SettingsDisclosureStyle())
                 if model.page != .about && model.page != .donation {
                 Divider()
                 HStack {
                     if model.receivingOrWaiting {Button(L("停止接收")){model.stop()}}
-                    if model.running {Button(L("显示画面")){model.showCarPlayWindow()}}
+                    if model.running {
+                        Button(L("显示画面")) { model.showCarPlayWindow() }
+                            .disabled(model.receiverState != .connected)
+                    }
                     Spacer()
                     Button(L(model.running ? "应用并重新连接" : "启动接收")){model.start()}.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(model.preparingConnection)
                 }.padding(16)

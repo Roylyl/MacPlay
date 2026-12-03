@@ -1,4 +1,5 @@
 // macOS direct receiver: system usbmuxd, local authentication and IOBluetooth.
+use std::io::{BufRead, Read};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,7 +44,7 @@ fn accessory_mac(pi: &str) -> [u8; 6] {
     m
 }
 
-fn cp_config() -> (CpConfig, Identity) {
+fn cp_config(passphrase: String) -> (CpConfig, Identity) {
     let name = env_s("LIVI_CP_NAME", "LIVI");
     let pi = env_s("LIVI_CP_PI", "");
     let cp = CpConfig {
@@ -54,7 +55,7 @@ fn cp_config() -> (CpConfig, Identity) {
         } else { None },
         wifi_iface: env_s("LIVI_WIFI_IFACE", "en0"),
         ssid: name.clone(),
-        passphrase: env_s("LIVI_PASSPHRASE", ""),
+        passphrase,
         channel: env_s("LIVI_CHANNEL", "36").parse().unwrap_or(36),
         security_type: SecurityType::WpaWpa2,
         airplay_port: env_s("LIVI_CP_AIRPLAY_PORT", "17000")
@@ -140,14 +141,36 @@ async fn direct_bluetooth(auth: SharedCoprocessor, identity: Identity, mut cp: C
 }
 
 
+fn wireless_passphrase() -> Result<String, String> {
+    if env_s("MACPLAY_PASSWORD_STDIN", "") != "1" {
+        return Ok(env_s("LIVI_PASSPHRASE", ""));
+    }
+    let mut line = String::new();
+    let invalid = || "Wi-Fi密码传输失败".to_string();
+    std::io::stdin()
+        .lock()
+        .take(1025)
+        .read_line(&mut line)
+        .map_err(|_| invalid())?;
+    if !line.ends_with('\n') {
+        return Err(invalid());
+    }
+    let password: String = serde_json::from_str(&line).map_err(|_| invalid())?;
+    if password.contains('\0') {
+        return Err(invalid());
+    }
+    Ok(password)
+}
+
 fn start_carplay() -> Result<(), String> {
-    let (cp, identity) = cp_config();
+    let wireless = env_s("LIVI_CP_WIRELESS", "") == "1";
+    let passphrase = if wireless {wireless_passphrase()?} else {String::new()};
+    let (cp, identity) = cp_config(passphrase);
     let dir = std::env::var("MACPLAY_AUTH_DIR").map_err(|_| "缺少认证目录".to_string())?;
     let auth = LocalCoprocessor::load(std::path::Path::new(&dir)).map_err(|e|e.to_string())?;
     let auth = SharedCoprocessor::new(Box::new(auth));
     let bcast = Broadcaster::default();
     let state = Arc::new(HelperState::default());
-    let wireless = env_s("LIVI_CP_WIRELESS", "") == "1";
     let tunnel_cp = if wireless { CpConfig {
         transport: Transport::Wireless,
         wifi_iface: env_s("LIVI_WIFI_IFACE", "en0"),
@@ -159,7 +182,21 @@ fn start_carplay() -> Result<(), String> {
     if wireless {
         tokio::spawn(direct_bluetooth(auth,identity,cp.clone(),bcast.clone(),state));
     } else {
-        tokio::spawn(crate::wired::watch_usbmuxd(auth,identity,cp.clone(),bcast.clone(),state,LinkPresence::always()));
+        let (ready, listening) = tokio::sync::watch::channel(0);
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lines().map_while(Result::ok) {
+                if let Some(request) = line.strip_prefix("wired-ready ").and_then(|id| id.parse::<u64>().ok()) {
+                    ready.send_if_modified(|current| {
+                        if request <= *current { return false; }
+                        *current = request;
+                        true
+                    });
+                }
+            }
+        });
+        tokio::spawn(crate::wired::watch_usbmuxd(
+            auth, identity, cp.clone(), bcast.clone(), state, LinkPresence::always(), listening,
+        ));
     }
     if env_s("MACPLAY_EXTERNAL_DISCOVERY", "") != "1" {
     let b=Bonjour::start(env_s("LIVI_CP_DEVICE_ID","02:4d:50:00:00:01"),cp.airplay_port as u16,cp.source_version,env_s("LIVI_CP_PK",""),env_s("LIVI_CP_PI",""),bcast).map_err(|e|e.to_string())?;

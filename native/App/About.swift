@@ -55,7 +55,7 @@ struct GitHubRelease: Decodable {
         }
     }
     private let defaults = UserDefaults.standard
-    var currentVersion: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.2.4" }
+    var currentVersion: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3.2" }
     var build: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "" }
     var architecture: String {
         #if arch(arm64)
@@ -81,7 +81,7 @@ struct GitHubRelease: Decodable {
         guard !checking, !isAutomatic || automatic else { return }
         let now = Date().timeIntervalSince1970
         if isAutomatic { defaults.set(now, forKey: "MacPlay.lastUpdateCheck") }
-        checking = true; status = "正在检查更新…"; detail = ""
+        checking = true; detail = ""
         Task {
             defer { checking = false }
             do {
@@ -176,20 +176,27 @@ struct MacPlayAboutView: View {
     @ObservedObject var updates: MacPlayUpdates
     var body: some View {
         Section(L("关于")) {
-            LabeledContent("MacPlay", value: updates.currentVersion)
+            LabeledContent(L("版本"), value: updates.currentVersion)
             LabeledContent(L("构建版本"), value: updates.build)
             LabeledContent(L("运行架构"), value: updates.architecture)
             LabeledContent(L("开源许可"), value: "GPL-3.0-or-later")
-            Link(L("项目主页"), destination: URL(string: "https://github.com/Roylyl/MacPlay")!)
+            LabeledContent(L("项目主页")) {
+                Link(destination: URL(string: "https://github.com/Roylyl/MacPlay")!) {
+                    Label("Roylyl/MacPlay", systemImage: "arrow.up.right.square")
+                }
+            }
         }
         Section(L("软件更新")) {
             Toggle(L("自动检查更新"), isOn: Binding(get: { updates.automatic }, set: { updates.setAutomatic($0) }))
-            HStack { Button(L(updates.checking ? "正在检查更新…" : "检查更新")) { updates.check() }.disabled(updates.checking); Button(L("查看发行说明")) { updates.openRelease() } }
-            Text(L(updates.status)).foregroundStyle(.secondary)
+            HStack {
+                Button(L(updates.checking ? "正在检查更新…" : "检查更新")) { updates.check() }.disabled(updates.checking)
+                Button(L("查看发行说明")) { updates.openRelease() }
+                if updates.installer != nil { Button(L("下载更新")) { updates.openDownload() }.buttonStyle(.borderedProminent) }
+            }
+            if !updates.status.isEmpty { Text(L(updates.status)).foregroundStyle(.secondary) }
             if !updates.detail.isEmpty { Text(updates.detail).font(.callout).foregroundStyle(.secondary).textSelection(.enabled) }
-            if updates.release != nil {
-                if updates.installer != nil { Button(L("下载更新")) { updates.openDownload() } }
-                if updates.installer == nil { Text(L("最新发行版暂无适合当前芯片的安装包，请查看发行说明。")).font(.callout).foregroundStyle(.secondary) }
+            if updates.release != nil && updates.installer == nil {
+                Text(L("最新发行版暂无适合当前芯片的安装包，请查看发行说明。")).font(.callout).foregroundStyle(.secondary)
             }
         }
         Section(L("日志")) {

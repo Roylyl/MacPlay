@@ -15,19 +15,19 @@ fn uplinks() -> &'static Mutex<HashMap<u32, Uplink>> {
 }
 
 /// Starts capturing and sending. Returns the id the caller closes it by.
-pub fn open(cfg: UplinkConfig) -> Option<u32> {
+pub fn open(mut cfg: UplinkConfig) -> Option<u32> {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    cfg.label = format!("0x{id:x}");
     let uplink = Uplink::new(cfg)?;
     if !uplink.start(){return None}
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     uplinks().lock().unwrap_or_else(|e| e.into_inner()).insert(id, uplink);
     eprintln!("[cp_mic] uplink 0x{id:x} open");
     Some(id)
 }
 
 pub fn close(id: u32) {
-    if uplinks().lock().unwrap_or_else(|e| e.into_inner()).remove(&id).is_some() {
-        eprintln!("[cp_mic] uplink 0x{id:x} close");
-    }
+    let uplink = uplinks().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    drop(uplink);
 }
 
 /// Reopen the existing sender; its nonce and RTP counters must never reset.

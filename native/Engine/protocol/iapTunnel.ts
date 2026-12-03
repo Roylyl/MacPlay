@@ -23,6 +23,7 @@ import { chachaOpen, hkdfSha512, nonce64 } from './crypto'
 const PKG_HEADER = 32
 const MSG_TYPE_COMM = 0x636f6d6d // 'comm' — the iAP DataStream message type
 const MAX_PACKAGE = 4 * 1024 * 1024
+const MAX_FRAME = 16 * 1024
 
 export class IapTunnel extends EventEmitter {
   private _server: net.Server | null = null
@@ -32,7 +33,7 @@ export class IapTunnel extends EventEmitter {
   private _cipherBuf = Buffer.alloc(0)
   private _plainBuf = Buffer.alloc(0)
 
-  constructor(shared: Buffer, seed: bigint | number) {
+  constructor(shared: Buffer, seed: bigint | number, private readonly peerHost?: string) {
     super()
     // Salt is "DataStream-Salt" + the seed as decimal (PRIu64). Read (phone -> us)
     // uses the Output key, like the screen path.
@@ -41,11 +42,11 @@ export class IapTunnel extends EventEmitter {
   }
 
   /** Listen on an ephemeral TCP port for the phone's iAP data connection. */
-  listen(): Promise<number> {
+  listen(host?: string): Promise<number> {
     return new Promise((resolve, reject) => {
       const server = net.createServer((sock) => this._onConnection(sock))
       server.on('error', reject)
-      server.listen({ port: 0, host: '::', ipv6Only: false }, () => {
+      server.listen({ port: 0, host: host || '::', ipv6Only: !!host }, () => {
         const addr = server.address()
         this._server = server
         resolve(typeof addr === 'object' && addr ? addr.port : 0)
@@ -61,15 +62,21 @@ export class IapTunnel extends EventEmitter {
   }
 
   private _onConnection(sock: net.Socket): void {
+    const normalize = (host: string) => host.split('%')[0].replace(/^::ffff:/i, '').toLowerCase()
+    if (this.peerHost && normalize(sock.remoteAddress || '') !== normalize(this.peerHost)) { sock.destroy(); return }
+    this._sock?.destroy()
     console.log(`[cpIapTunnel] iAP data connection from ${sock.remoteAddress}:${sock.remotePort}`)
     this._sock = sock
     this._cipherBuf = Buffer.alloc(0)
     this._plainBuf = Buffer.alloc(0)
     this._readCtr = 0n
-    sock.on('data', (chunk: Buffer) => this._onData(chunk))
+    sock.on('data', (chunk: Buffer) => {
+      if (this._sock === sock) this._onData(chunk)
+    })
     sock.on('error', (e) => console.warn(`[cpIapTunnel] socket error: ${e.message}`))
     sock.on('close', () => {
-      if (this._sock === sock) this._sock = null
+      if (this._sock !== sock) return
+      this._sock = null
       console.log('[cpIapTunnel] iAP data connection closed')
       this.emit('closed')
     })
@@ -82,6 +89,7 @@ export class IapTunnel extends EventEmitter {
     for (;;) {
       if (this._cipherBuf.length < 2) break
       const len = this._cipherBuf.readUInt16LE(0)
+      if (len > MAX_FRAME) { this._sock?.destroy(); return }
       const frameLen = 2 + len + 16
       if (this._cipherBuf.length < frameLen) break
       const aad = this._cipherBuf.subarray(0, 2)

@@ -103,29 +103,42 @@ static NSRect mpVideoRect(NSView *view, double aspect) {
                     width, height);
 }
 
-static void mpSetWindowAspect(double aspect) {
-  mpAspect = isfinite(aspect) && aspect > 0 ? aspect : 16.0 / 9.0;
+static void mpSetWindowAspect(double aspect, bool fitDefault = false) {
+  const double next = isfinite(aspect) && aspect > 0 ? aspect : 16.0 / 9.0;
+  const bool changed = fabs(mpAspect - next) > 0.0001;
+  mpAspect = next;
   if (!macplayWindow) return;
+  if (!changed && !fitDefault) return;
   [macplayWindow setContentAspectRatio:NSMakeSize(mpAspect, 1.0)];
   if (macplayWindow.styleMask & NSWindowStyleMaskFullScreen) return;
 
   if (mpEnteringFullscreen) return;
-  NSScreen *screen = mpSelectedScreen();
+  NSScreen *screen = fitDefault ? mpSelectedScreen() : (macplayWindow.screen ?: mpSelectedScreen());
   if (!screen) return;
   // The desktop's backingScaleFactor can describe a scaled render buffer,
   // not the panel. Map physical video pixels through the physical panel size.
   NSSize fixed = NSMakeSize(mpWidth * screen.frame.size.width / mpPanelWidth,
                             mpHeight * screen.frame.size.height / mpPanelHeight);
   if(!mpStrictPixels) {
-    double width=fmin(960.0,fmin(screen.visibleFrame.size.width*0.8,screen.visibleFrame.size.height*0.8*mpAspect));
+    double width = fitDefault
+      ? fmin(960.0,fmin(screen.visibleFrame.size.width*0.8,screen.visibleFrame.size.height*0.8*mpAspect))
+      : fmin(macplayWindow.contentView.bounds.size.width,
+             fmin(screen.visibleFrame.size.width, screen.visibleFrame.size.height * mpAspect));
     fixed=NSMakeSize(width,width/mpAspect);
   }
+  const NSRect previous = macplayWindow.frame;
   [macplayWindow setContentSize:fixed];
   macplayWindow.contentView.needsLayout=YES;
   [macplayWindow.contentView layoutSubtreeIfNeeded];
   NSRect visible = screen.visibleFrame, frame = macplayWindow.frame;
-  [macplayWindow setFrameOrigin:NSMakePoint(NSMidX(visible)-frame.size.width/2,
-                                           NSMidY(visible)-frame.size.height/2)];
+  if (fitDefault) {
+    [macplayWindow setFrameOrigin:NSMakePoint(NSMidX(visible)-frame.size.width/2,
+                                             NSMidY(visible)-frame.size.height/2)];
+  } else {
+    const double left = fmax(NSMinX(visible), fmin(NSMinX(previous), NSMaxX(visible) - frame.size.width));
+    const double bottom = fmax(NSMinY(visible), fmin(NSMaxY(previous) - frame.size.height, NSMaxY(visible) - frame.size.height));
+    [macplayWindow setFrameOrigin:NSMakePoint(left, bottom)];
+  }
 }
 
 static void mpLogWindow() {
@@ -186,7 +199,7 @@ static void mpLogWindow() {
   NSLog(@"[MacPlay window] failed to enter fullscreen");
 }
 - (void)windowDidExitFullScreen:(NSNotification *)notification {
-  (void)notification; mpSetWindowAspect(mpAspect); mpLogWindow();
+  (void)notification; mpSetWindowAspect(mpAspect, mpStrictPixels); mpLogWindow();
   if (mpHideAfterFullscreen) {mpHideAfterFullscreen=false;[macplayWindow orderOut:nil];}
 }
 @end
@@ -314,7 +327,7 @@ extern "C" void macplay_configure_window(double width, double height,
       panelWidth <= 0 || panelHeight <= 0) return;
   mpWidth=width; mpHeight=height; mpPanelWidth=panelWidth; mpPanelHeight=panelHeight;
   mpDefaultFullscreen=fullscreen;mpStrictPixels=strict;
-  mpSetWindowAspect(width/height);
+  mpSetWindowAspect(width/height, true);
 }
 
 #ifndef MACPLAY_WINDOW_STANDALONE
@@ -489,9 +502,43 @@ extern "C" void livi_set_backdrop(guintptr parent, double r, double g, double b)
 #endif
 
 // MacPlay's standalone AppKit video surface; no browser or HTML UI.
-struct MPInput { double x,y; int down; };
+struct MPInput { double x,y; int down; bool move; };
 static std::deque<MPInput> mpInputs;
-static void mpQueue(double x,double y,int down) {mpInputs.push_back({x,y,down});}
+static void mpQueue(double x, double y, int down, bool move = false) {
+ if (move && !mpInputs.empty() && mpInputs.back().move) {
+  mpInputs.back() = {x,y,down,true};
+  return;
+ }
+ if (mpInputs.size() >= 128) {
+  if (move) return;
+  // Preserve the release even if repeated transitions overflow a stalled pump.
+  mpInputs.clear();
+  mpInputs.push_back({x,y,0,false});
+  if (!down) return;
+ }
+ mpInputs.push_back({x,y,down,move});
+}
+
+enum class MPPeripheralKind : int { Rotate = 1, Press, Back, ReleaseSource };
+struct MPPeripheralInput { MPPeripheralKind kind; int value; uint32_t press, epoch; };
+static std::deque<MPPeripheralInput> mpPeripheralInputs;
+static bool mpVideoInputReady = false;
+static bool mpPeripheralReady = false;
+static uint32_t mpPeripheralEpoch = 0, mpVideoPressOwner = 0, mpNextVideoPress = 0;
+static bool mpWheelAsKnob = true, mpReverseVertical = false, mpReverseHorizontal = false, mpRightClickBack = true;
+
+static void mpQueuePeripheral(MPPeripheralKind kind, int value = 0, uint32_t press = 0) {
+ if (!mpPeripheralReady) return;
+ const bool release = kind == MPPeripheralKind::ReleaseSource ||
+                      (kind == MPPeripheralKind::Press && value == 0);
+ if (mpPeripheralInputs.size() >= 48 && !release) return;
+ if (mpPeripheralInputs.size() >= 64) {
+  mpPeripheralInputs.clear();
+  mpPeripheralInputs.push_back({MPPeripheralKind::ReleaseSource,0,0,mpPeripheralEpoch});
+  return;
+ }
+ mpPeripheralInputs.push_back({kind,value,press,mpPeripheralEpoch});
+}
 // Draw the whole button so AppKit's detached title-bar cells can't cover glyphs.
 @interface MacPlayTrafficLightButton : NSButton {
  NSWindowButton _kind;
@@ -541,7 +588,7 @@ static void mpQueue(double x,double y,int down) {mpInputs.push_back({x,y,down});
 }
 @end
 
-// A compact floating title bar leaves the video at its original pixel size.
+// Keep the floating controls in the same composited window as the video.
 @interface MacPlayFloatingTitleBar : NSView {
  NSView *_controls;
 }
@@ -557,7 +604,6 @@ static void mpQueue(double x,double y,int down) {mpInputs.push_back({x,y,down});
   if(@available(macOS 26.0,*)) {
    NSGlassEffectView *glass=[[NSGlassEffectView alloc] initWithFrame:self.bounds];
    glass.style=NSGlassEffectViewStyleClear;
-
    glass.cornerRadius=18;
    glass.contentView=_controls;
    glass.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
@@ -578,45 +624,70 @@ static void mpQueue(double x,double y,int down) {mpInputs.push_back({x,y,down});
  return self;
 }
 - (NSView *)controls {return _controls;}
-- (NSView *)hitTest:(NSPoint)point {
- NSView *hit=[super hitTest:point];
- if(!hit)return nil;
- for(NSView *view=hit;view && view!=self;view=view.superview)
-  if([view isKindOfClass:NSButton.class])return view;
- return self;
+@end
+
+@interface MacPlayTitleBarGrip : NSView {
+ BOOL _dragging;
+ CFTimeInterval _dragEndedAt;
 }
-- (BOOL)acceptsFirstMouse:(NSEvent *)event {return YES;}
-- (BOOL)mouseDownCanMoveWindow { return YES; }
+@property(readonly,getter=isDragging) BOOL dragging;
+@property(readonly) CFTimeInterval dragEndedAt;
+@end
+@implementation MacPlayTitleBarGrip
+- (BOOL)isDragging {return _dragging;}
+- (CFTimeInterval)dragEndedAt {return _dragEndedAt;}
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {(void)event;return YES;}
 - (void)mouseDown:(NSEvent *)event {
- if (!(self.window.styleMask & NSWindowStyleMaskFullScreen))
-  [self.window performWindowDragWithEvent:event];
+ NSWindow *window=self.window;
+ if(!window.isMovable || (window.styleMask & NSWindowStyleMaskFullScreen))return;
+ _dragging=YES;
+ [window performWindowDragWithEvent:event];
+ _dragging=NO;
+ _dragEndedAt=CACurrentMediaTime();
 }
-// Never bubble the release, drag or scroll back to the CarPlay input surface.
-- (void)mouseUp:(NSEvent *)event {(void)event;}
-- (void)mouseDragged:(NSEvent *)event {(void)event;}
-- (void)scrollWheel:(NSEvent *)event {(void)event;}
+- (void)drawRect:(NSRect)dirtyRect {
+ (void)dirtyRect;
+ NSRect grip=NSMakeRect(NSMidX(self.bounds)-17,NSMidY(self.bounds)-1.5,34,3);
+ [[[NSColor labelColor] colorWithAlphaComponent:0.5] setFill];
+ [[NSBezierPath bezierPathWithRoundedRect:grip xRadius:1.5 yRadius:1.5] fill];
+}
 @end
 
 @interface MacPlayInputView : NSView {
  MPScrollGesture _scroll;
+ MPWheelAccumulator _knobWheel;
  NSTimer *_scrollTimer;
  BOOL _pointerDown;
+ uint32_t _middlePress;
+ BOOL _middleObserved;
  BOOL _hasPointerActivity;
+ BOOL _titleBarRequested;
+ BOOL _titleBarSuppressed;
  CFTimeInterval _edgeHoverStart, _exitHoverStart;
+ CFTimeInterval _titleFadeTick, _lastTitleMotion;
+ NSPoint _lastTitlePointer;
+ CGFloat _titleFadeProgress;
  MacPlayFloatingTitleBar *_titleBar;
  NSTrackingArea *_titleTracking;
  MacPlayTrafficLightButton *_closeButton;
  MacPlayTrafficLightButton *_minimizeButton;
+ MacPlayTitleBarGrip *_titleGrip;
  CAShapeLayer *_cornerMask;
 }
 - (void)updateFloatingTitleBar;
-- (void)updateFloatingTitleBarForPoint:(NSPoint)point;
+- (void)updateFloatingTitleBarForPoint:(NSPoint)point atTime:(CFTimeInterval)now;
+- (void)resetFloatingTitleBar;
+- (void)resetWheel;
+- (void)resetPeripheral;
+- (void)syncVideoPress:(uint32_t)owner;
+- (void)rejectVideoPress:(uint32_t)press;
 @end
 @implementation MacPlayInputView
 - (instancetype)initWithFrame:(NSRect)frame {
  if ((self=[super initWithFrame:frame])) {
   self.wantsLayer=YES;
   _titleBar=[[MacPlayFloatingTitleBar alloc] initWithFrame:NSMakeRect(0,0,300,36)];
+  _titleBar.alphaValue=0;
   _titleBar.hidden=YES;
   MacPlayTrafficLightButton *close=[[MacPlayTrafficLightButton alloc] initWithFrame:NSMakeRect(12,11,14,14) kind:NSWindowCloseButton];
   _closeButton=close;
@@ -636,6 +707,9 @@ static void mpQueue(double x,double y,int down) {mpInputs.push_back({x,y,down});
   title.frame=NSMakeRect(58,9,184,18);
   title.autoresizingMask=NSViewWidthSizable;
   [_titleBar.controls addSubview:title];
+  _titleGrip=[[MacPlayTitleBarGrip alloc] initWithFrame:NSMakeRect(118,24,64,12)];
+  _titleGrip.autoresizingMask=NSViewMinXMargin|NSViewMaxXMargin;
+  [_titleBar.controls addSubview:_titleGrip];
   [self addSubview:_titleBar positioned:NSWindowAbove relativeTo:nil];
  }
  return self;
@@ -643,26 +717,35 @@ static void mpQueue(double x,double y,int down) {mpInputs.push_back({x,y,down});
 - (void)didAddSubview:(NSView *)subview {
  [super didAddSubview:subview];self.needsLayout=YES;
 }
-- (BOOL)pointIsInFloatingTitleBar:(NSPoint)point {
- return !_titleBar.hidden && NSPointInRect(point,_titleBar.frame);
-}
 - (NSView *)hitTest:(NSPoint)point {
  NSPoint local=[self convertPoint:point fromView:self.superview];
  if(!NSPointInRect(local,self.bounds))return nil;
- if([self pointIsInFloatingTitleBar:local]) {
-  NSView *hit=[_titleBar hitTest:local];
-  return hit ?: _titleBar;
+ NSEvent *event=NSApp.currentEvent;
+ if(event && event.type==NSEventTypeLeftMouseDown && !_pointerDown &&
+    _titleBarRequested && !_titleBar.hidden && _titleBar.alphaValue>=0.1 &&
+    NSPointInRect(local,_titleBar.frame)) {
+  NSPoint controlsPoint=[_titleBar.controls convertPoint:local fromView:self];
+  if(_closeButton.enabled && NSPointInRect(controlsPoint,_closeButton.frame))return _closeButton;
+  if(!(self.window.styleMask & NSWindowStyleMaskFullScreen)) {
+   if(_minimizeButton.enabled && NSPointInRect(controlsPoint,_minimizeButton.frame))return _minimizeButton;
+   if(self.window.isMovable && !_titleGrip.hidden && NSPointInRect(controlsPoint,_titleGrip.frame))return _titleGrip;
+  }
  }
- // Video renderer subviews must not steal input or title-bar releases.
  return self;
 }
-- (void)closeFloatingWindow:(id)sender { [self.window performClose:sender]; }
-- (void)minimizeFloatingWindow:(id)sender { [self.window miniaturize:sender]; }
+- (void)closeFloatingWindow:(id)sender {
+ [self resetFloatingTitleBar];
+ [self.window performClose:sender];
+}
+- (void)minimizeFloatingWindow:(id)sender {
+ [self releaseInput:nil];
+ [self resetFloatingTitleBar];
+ [self.window miniaturize:sender];
+}
 - (void)layout {
  [super layout];
- CGFloat width=fmin(300, fmax(0,self.bounds.size.width-20));
- _titleBar.frame=NSMakeRect((self.bounds.size.width-width)/2,
-                          self.bounds.size.height-46,width,36);
+ CGFloat width=fmin(300,fmax(0,NSWidth(self.bounds)-20));
+ _titleBar.frame=NSMakeRect(NSMidX(self.bounds)-width/2,NSMaxY(self.bounds)-46,width,36);
  // Empirical radius for a 960x360-point CarPlay window at Retina 2x.
  // This is not an Apple standard; other sizes and scales need visual validation.
  CGFloat radius=(self.window.styleMask & NSWindowStyleMaskFullScreen) ? 0 : 28;
@@ -693,35 +776,67 @@ static void mpQueue(double x,double y,int down) {mpInputs.push_back({x,y,down});
     owner:self userInfo:nil];
  [self addTrackingArea:_titleTracking];
 }
-- (void)updateFloatingTitleBar {
- // Do not expose inactive glass or gray window controls during presentation.
- // The initial pointer position alone should not reveal the toolbar.
- if(!_hasPointerActivity || !self.window.isKeyWindow || !NSApp.isActive) {
-  _titleBar.hidden=YES;_edgeHoverStart=0;_exitHoverStart=0;_closeButton.showsHoverSymbol=NO;_minimizeButton.showsHoverSymbol=NO;return;
- }
- NSPoint point=[self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
- [self updateFloatingTitleBarForPoint:point];
+- (void)resetFloatingTitleBar {
+ _hasPointerActivity=NO;
+ _titleBarRequested=NO;
+ _titleBarSuppressed=NO;
+ _edgeHoverStart=_exitHoverStart=_titleFadeTick=_lastTitleMotion=0;
+ _titleFadeProgress=0;
+ _titleBar.alphaValue=0;
+ _titleBar.hidden=YES;
+ _closeButton.showsHoverSymbol=NO;_minimizeButton.showsHoverSymbol=NO;
 }
-- (void)updateFloatingTitleBarForPoint:(NSPoint)point {
- CFTimeInterval now=CACurrentMediaTime();
+- (void)updateFloatingTitleBar {
+ NSWindow *window=self.window;
+ if(!window.isVisible || window.isMiniaturized || !window.isKeyWindow || !NSApp.isActive ||
+    window.attachedSheet || mpEnteringFullscreen) {
+  [self resetFloatingTitleBar];return;
+ }
+ if(!_hasPointerActivity)return;
+ NSPoint point=[self convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
+ [self updateFloatingTitleBarForPoint:point atTime:CACurrentMediaTime()];
+}
+- (void)updateFloatingTitleBarForPoint:(NSPoint)point atTime:(CFTimeInterval)now {
+ BOOL dragging=_titleGrip.isDragging;
+ // Advance from the current opacity, including when rapid hover changes
+ // reverse the fade. The existing main-thread pump owns the whole animation.
+ if(_titleFadeTick>0) {
+  const CGFloat step=(now-_titleFadeTick)/0.5;
+  _titleFadeProgress=std::clamp(_titleFadeProgress+(_titleBarRequested||dragging?step:-step),0.0,1.0);
+ }
+ _titleFadeTick=now;
+ const CGFloat dx=point.x-_lastTitlePointer.x,dy=point.y-_lastTitlePointer.y;
+ if(!_lastTitleMotion || dragging || dx*dx+dy*dy>=9 || _titleGrip.dragEndedAt>_lastTitleMotion) {
+  _lastTitlePointer=point;_lastTitleMotion=now;
+ }
  BOOL inside=NSPointInRect(point,self.bounds);
- BOOL edge=inside && point.y>=NSMaxY(self.bounds)-12;
- // Preserve a bridge from the edge down to the floating controls.
- BOOL bridge=inside && point.x>=NSMinX(_titleBar.frame) && point.x<=NSMaxX(_titleBar.frame) && point.y>=NSMinY(_titleBar.frame);
- BOOL show=!_titleBar.hidden;
- if(_pointerDown){show=NO;_edgeHoverStart=0;_exitHoverStart=0;}
+ BOOL edge=inside && point.y>=NSMaxY(self.bounds)-26;
+ NSRect holdZone=NSInsetRect(_titleBar.frame,-10,-6);
+ BOOL bridge=inside && point.x>=NSMinX(holdZone) && point.x<=NSMaxX(holdZone) && point.y>=NSMinY(holdZone);
+ BOOL inZone=edge||bridge;
+ if(!inZone)_titleBarSuppressed=NO;
+ if(_titleBarRequested && inZone && !dragging && now-_lastTitleMotion>=1.3)
+  _titleBarSuppressed=YES;
+ BOOL show=_titleBarRequested;
+ if(dragging){show=YES;_edgeHoverStart=0;_exitHoverStart=0;}
+ else if(_pointerDown||_titleBarSuppressed){show=NO;_edgeHoverStart=0;_exitHoverStart=0;}
  else if(!show){
   _exitHoverStart=0;
-  if(edge){if(!_edgeHoverStart)_edgeHoverStart=now;if(now-_edgeHoverStart>=0.2){show=YES;_edgeHoverStart=0;}}
+  if(_titleFadeProgress>0 && inZone){show=YES;_edgeHoverStart=0;}
+  else if(edge){if(!_edgeHoverStart)_edgeHoverStart=now;if(now-_edgeHoverStart>=0.07){show=YES;_edgeHoverStart=0;}}
   else _edgeHoverStart=0;
  }else{
   _edgeHoverStart=0;
-  if(edge||bridge)_exitHoverStart=0;
+  if(inZone)_exitHoverStart=0;
   else{if(!_exitHoverStart)_exitHoverStart=now;if(now-_exitHoverStart>=0.2){show=NO;_exitHoverStart=0;}}
  }
- if(self.window.attachedSheet)show=YES;
- _titleBar.hidden=!show;
+ if(show && !_titleBarRequested)_lastTitleMotion=now;
+ _titleBarRequested=show;
+ _titleBar.hidden=!show && _titleFadeProgress==0;
+ const CGFloat progress=_titleFadeProgress;
+ _titleBar.alphaValue=progress*progress*(3-2*progress);
  _minimizeButton.enabled=!(self.window.styleMask & NSWindowStyleMaskFullScreen);
+ _titleGrip.hidden=!_minimizeButton.enabled || !self.window.isMovable;
  NSPoint controlsPoint=[_titleBar.controls convertPoint:point fromView:self];
  BOOL buttonHover=show && NSPointInRect(controlsPoint,NSMakeRect(6,5,50,26));
  _closeButton.showsHoverSymbol=buttonHover;
@@ -735,35 +850,99 @@ static void mpQueue(double x,double y,int down) {mpInputs.push_back({x,y,down});
  [_scrollTimer invalidate];_scrollTimer=nil;
  if(_scroll.active){mpQueue(_scroll.x,_scroll.y,0);_scroll.end();}
 }
+- (void)resetWheel { [self finishScroll]; _knobWheel.reset(); }
+- (void)resetPeripheral { _middlePress=0; _middleObserved=NO; _knobWheel.reset(); }
+- (void)syncVideoPress:(uint32_t)owner {
+ if (!_middlePress) return;
+ if (_middlePress == owner) _middleObserved = YES;
+ else if (_middleObserved) [self resetPeripheral];
+}
+- (void)rejectVideoPress:(uint32_t)press {
+ if (_middlePress == press) [self resetPeripheral];
+}
+- (void)endMiddle {
+ if (_middlePress) mpQueuePeripheral(MPPeripheralKind::Press, 0, _middlePress);
+ _middlePress = 0;
+ _middleObserved = NO;
+}
 - (void)releaseInput:(NSNotification *)note {
- (void)note;[self finishScroll];
+ (void)note;[self resetWheel];
  if(_pointerDown){mpQueue(_scroll.x,_scroll.y,0);_pointerDown=NO;}
+ const uint32_t press = _middlePress ?: mpVideoPressOwner;
+ mpPeripheralInputs.clear();
+ if (press) mpQueuePeripheral(MPPeripheralKind::ReleaseSource, 0, press);
+ [self resetPeripheral];
+}
+- (BOOL)canInteract {
+ return mpVideoInputReady && self.window.isKeyWindow && NSApp.isActive && !self.window.attachedSheet;
+}
+- (BOOL)pointInVideo:(NSEvent *)event {
+ NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+ return NSPointInRect(point, mpVideoRect(self, mpAspect));
 }
 - (void)record:(NSEvent *)event down:(int)down {
- [self finishScroll];
+ if (down && ![self canInteract]) return;
+ [self resetWheel];
+ [self endMiddle];
  NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];
  if(down==0 && !_pointerDown)return;
- if(!_pointerDown && [self pointIsInFloatingTitleBar:p])return;
  NSRect video=mpVideoRect(self,mpAspect);
  if(video.size.width<=0||video.size.height<=0)return;
  double x=(p.x-video.origin.x)/video.size.width,y=1-(p.y-video.origin.y)/video.size.height;
  if(!_pointerDown&&(x<0||x>1||y<0||y>1))return;
  x=MPScrollGesture::clamp(x);y=MPScrollGesture::clamp(y);
- _scroll.x=x;_scroll.y=y;_pointerDown=down==1;mpQueue(x,y,down);
+ const bool move = down && _pointerDown;
+ _scroll.x=x;_scroll.y=y;_pointerDown=down==1;mpQueue(x,y,down,move);
 }
 - (void)mouseDown:(NSEvent *)event { _edgeHoverStart=0;_exitHoverStart=0;[self record:event down:1];[self updateFloatingTitleBar]; }
-- (void)mouseDragged:(NSEvent *)event { [self record:event down:1]; }
+- (void)mouseDragged:(NSEvent *)event { if (_pointerDown) [self record:event down:1]; }
 - (void)mouseUp:(NSEvent *)event { [self record:event down:0]; }
+- (void)otherMouseDown:(NSEvent *)event {
+ if (event.buttonNumber != 2 || _pointerDown || _middlePress || !mpPeripheralReady ||
+     ![self canInteract] || ![self pointInVideo:event]) return;
+ [self resetWheel];
+ if (++mpNextVideoPress == 0) ++mpNextVideoPress;
+ _middlePress = mpNextVideoPress;
+ _middleObserved = NO;
+ mpQueuePeripheral(MPPeripheralKind::Press, 1, _middlePress);
+}
+- (void)otherMouseDragged:(NSEvent *)event {
+ if (event.buttonNumber == 2 && !(NSEvent.pressedMouseButtons & 4)) [self endMiddle];
+}
+- (void)otherMouseUp:(NSEvent *)event { if (event.buttonNumber == 2) [self endMiddle]; }
+- (void)rightMouseDown:(NSEvent *)event {
+ if (!mpRightClickBack || !mpPeripheralReady || ![self canInteract] || ![self pointInVideo:event]) return;
+ [self resetWheel];
+ [self endMiddle];
+ if (_pointerDown) { mpQueue(_scroll.x, _scroll.y, 0); _pointerDown = NO; }
+ mpQueuePeripheral(MPPeripheralKind::Back);
+}
 - (void)scrollWheel:(NSEvent *)event {
+ if (![self canInteract] || _pointerDown) return;
  NSPoint pointer=[self convertPoint:event.locationInWindow fromView:nil];
- if([self pointIsInFloatingTitleBar:pointer]) {[self finishScroll];return;}
- if(_pointerDown)return;
  // CarPlay supplies its own fling after release; do not replay macOS momentum.
- if(event.momentumPhase!=NSEventPhaseNone){[self finishScroll];return;}
- if(event.phase & (NSEventPhaseEnded|NSEventPhaseCancelled)){[self finishScroll];return;}
+ if(event.momentumPhase!=NSEventPhaseNone || (event.modifierFlags & NSEventModifierFlagControl)){
+  [self resetWheel];return;
+ }
+ if(event.phase & (NSEventPhaseEnded|NSEventPhaseCancelled)){[self resetWheel];return;}
  NSRect video=mpVideoRect(self,mpAspect);
  if(video.size.width<=0||video.size.height<=0)return;
  double dx=event.scrollingDeltaX,dy=event.scrollingDeltaY;
+ if (!isfinite(dx) || !isfinite(dy)) { [self resetWheel]; return; }
+ if (mpWheelAsKnob) {
+  if (!mpPeripheralReady || !NSPointInRect(pointer, video)) { _knobWheel.reset(); return; }
+  // NSEvent reports the movement of the content. Rightward/downward wheel
+  // input corresponds to a negative content delta and a clockwise turn.
+  int steps = _knobWheel.read(-dx, -dy, event.hasPreciseScrollingDeltas, event.timestamp,
+                              mpReverseVertical, mpReverseHorizontal);
+  if (steps) [self endMiddle];
+  while (steps) {
+   const int batch = std::clamp(steps, -12, 12);
+   mpQueuePeripheral(MPPeripheralKind::Rotate, batch);
+   steps -= batch;
+  }
+  return;
+ }
  if(!event.hasPreciseScrollingDeltas){dx*=12;dy*=12;}
  if(dx==0&&dy==0)return;
  if(!_scroll.active){
@@ -773,8 +952,9 @@ static void mpQueue(double x,double y,int down) {mpInputs.push_back({x,y,down});
   mpQueue(_scroll.x,_scroll.y,1);
  }
  // CarPlay touch coordinates increase downwards; preserve NSEvent vertical direction.
- _scroll.scroll(dx,dy,video.size.width,video.size.height);
- mpQueue(_scroll.x,_scroll.y,1);
+ _scroll.move(std::clamp(dx / video.size.width, -.04, .04),
+              std::clamp(dy / video.size.height, -.04, .04));
+ mpQueue(_scroll.x,_scroll.y,1,true);
  [_scrollTimer invalidate];
  _scrollTimer=[NSTimer scheduledTimerWithTimeInterval:0.15 target:self selector:@selector(finishScroll) userInfo:nil repeats:NO];
 }
@@ -782,27 +962,79 @@ static void mpQueue(double x,double y,int down) {mpInputs.push_back({x,y,down});
  if(event.modifierFlags & NSEventModifierFlagCommand) {
   NSString *key=event.charactersIgnoringModifiers.lowercaseString;
   if([key isEqualToString:@"w"]) {[self.window performClose:nil];return;}
-  if([key isEqualToString:@"m"] && !(self.window.styleMask & NSWindowStyleMaskFullScreen)) {[self.window miniaturize:nil];return;}
+  if([key isEqualToString:@"m"] && !(self.window.styleMask & NSWindowStyleMaskFullScreen)) {[self minimizeFloatingWindow:nil];return;}
  }
  if(event.keyCode==53) {
   [self releaseInput:nil];
+  [self resetFloatingTitleBar];
   if(macplayWindow.styleMask & NSWindowStyleMaskFullScreen) {
    mpHideAfterFullscreen=true;[macplayWindow toggleFullScreen:nil];
   } else [macplayWindow orderOut:nil];
  }
 }
 @end
+
+extern "C" void macplay_set_simulation_settings(bool enabled, bool reverseVertical, bool reverseHorizontal, bool backEnabled) {
+ if (mpWheelAsKnob != enabled || mpReverseVertical != reverseVertical || mpReverseHorizontal != reverseHorizontal) {
+  [(MacPlayInputView *)macplayWindow.contentView resetWheel];
+  mpPeripheralInputs.erase(std::remove_if(mpPeripheralInputs.begin(), mpPeripheralInputs.end(),
+   [](const auto &input) { return input.kind == MPPeripheralKind::Rotate; }), mpPeripheralInputs.end());
+ }
+ mpWheelAsKnob = enabled;
+ mpReverseVertical = reverseVertical;
+ mpReverseHorizontal = reverseHorizontal;
+ mpRightClickBack = backEnabled;
+}
+
+extern "C" void macplay_set_peripheral_state(bool ready, uint32_t epoch, uint32_t videoPress) {
+ if (epoch != mpPeripheralEpoch || !ready) {
+  mpPeripheralInputs.clear();
+  [(MacPlayInputView *)macplayWindow.contentView resetPeripheral];
+ }
+ mpPeripheralReady = ready;
+ mpPeripheralEpoch = epoch;
+ mpVideoPressOwner = ready ? videoPress : 0;
+ [(MacPlayInputView *)macplayWindow.contentView syncVideoPress:mpVideoPressOwner];
+}
+
+extern "C" void macplay_set_video_input_ready(bool ready) {
+ if (!ready) {
+  mpInputs.clear();
+  [(MacPlayInputView *)macplayWindow.contentView releaseInput:nil];
+ }
+ mpVideoInputReady = ready;
+}
+
+extern "C" void macplay_reject_video_press(uint32_t press, uint32_t epoch) {
+ if (epoch == mpPeripheralEpoch && press)
+  [(MacPlayInputView *)macplayWindow.contentView rejectVideoPress:press];
+}
+
+extern "C" bool macplay_take_peripheral_input(int *kind, int *value, uint32_t *press, uint32_t *epoch) {
+ if (mpPeripheralInputs.empty()) return false;
+ const auto input = mpPeripheralInputs.front();
+ mpPeripheralInputs.pop_front();
+ *kind = static_cast<int>(input.kind);
+ *value = input.value;
+ *press = input.press;
+ *epoch = input.epoch;
+ return true;
+}
+
 extern "C" void macplay_close_window() {
  mpClosingWindow=true;
  if(macplayWindow){
   MacPlayInputView *view=(MacPlayInputView *)macplayWindow.contentView;
   [view releaseInput:nil];
+  [view resetFloatingTitleBar];
   [[NSNotificationCenter defaultCenter] removeObserver:view];
   if(NSWindow *sheet=macplayWindow.attachedSheet){[NSApp endSheet:sheet returnCode:NSModalResponseCancel];[sheet orderOut:nil];}
   [[NSNotificationCenter defaultCenter] removeObserver:mpWindowDelegate];
   [macplayWindow setDelegate:nil];[macplayWindow orderOut:nil];[macplayWindow close];macplayWindow=nil;mpWindowDelegate=nil;
  }
  mpInputs.clear();
+ mpPeripheralInputs.clear();
+ mpVideoInputReady = false;
  mpWindowAction=0;mpCloseRequested=false;mpClosePromptOpen=false;
  mpEnteringFullscreen=false;mpHideAfterFullscreen=false;
 }
@@ -828,8 +1060,10 @@ static uintptr_t mpWindow(double aspect, bool present) {
   view.layer.cornerRadius=0;view.layer.masksToBounds=YES;
   [macplayWindow setContentView:view];
   if(NSScreen *screen=mpSelectedScreen()) [macplayWindow setFrameOrigin:screen.frame.origin];
-  mpSetWindowAspect(mpAspect);
+  mpSetWindowAspect(mpAspect, true);
   [[NSNotificationCenter defaultCenter] addObserver:view selector:@selector(releaseInput:) name:NSWindowDidResignKeyNotification object:macplayWindow];
+  [[NSNotificationCenter defaultCenter] addObserver:view selector:@selector(releaseInput:) name:NSWindowWillMiniaturizeNotification object:macplayWindow];
+  [[NSNotificationCenter defaultCenter] addObserver:view selector:@selector(releaseInput:) name:NSApplicationDidResignActiveNotification object:NSApp];
  }
  if(!present)return (uintptr_t)macplayWindow.contentView;
  if(macplayWindow.isMiniaturized) [macplayWindow deminiaturize:nil];

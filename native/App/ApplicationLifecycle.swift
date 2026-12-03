@@ -65,7 +65,7 @@ import Combine
             item.target=self;item.isEnabled=enabled;menu.addItem(item)
         }
         item("显示MacPlay",#selector(showMain))
-        item("显示CarPlay",#selector(showCarPlay),enabled:model?.running == true)
+        item("显示CarPlay",#selector(showCarPlay),enabled:model?.receiverState == .connected)
         menu.addItem(.separator())
         item(model?.receivingOrWaiting == true ? "停止接收" : "启动接收",#selector(toggleReceiver))
         menu.addItem(.separator())
@@ -147,8 +147,11 @@ import Combine
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication) -> Bool {false}
     func applicationShouldTerminate(_ sender:NSApplication) -> NSApplication.TerminateReply {
+        guard !terminating else {return .terminateLater}
         terminating=true
-        model?.stop(restoreMain:false)
+        if model?.finishReceivingBeforeQuit({sender.reply(toApplicationShouldTerminate:true)}) == true {
+            return .terminateLater
+        }
         return .terminateNow
     }
 }

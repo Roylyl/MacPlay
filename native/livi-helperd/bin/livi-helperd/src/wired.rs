@@ -161,83 +161,154 @@ pub async fn watch_usbmuxd(
     bcast: Broadcaster,
     state: Arc<HelperState>,
     link: Arc<LinkPresence>,
+    mut listening: tokio::sync::watch::Receiver<u64>,
 ) {
+    use iap2_wired::usbmuxd::{self, Stage};
+    use livi_runtime::net;
     use std::collections::HashSet;
+    use tokio::time::{Instant, timeout, timeout_at};
 
-    // UDID -> cancel handle for its running session. Fired when the phone leaves the bus, so the
-    // session ends instead of hanging on a carkit stream usbmuxd keeps open. One attempt per plug-in.
-    let mut active: HashMap<String, Arc<Notify>> = HashMap::new();
-
+    let mut retired = HashSet::new();
+    let mut request = 0u64;
+    let mut reserved: Option<String> = None;
+    let target = normalize_udid(&std::env::var("MACPLAY_TARGET_USB").unwrap_or_default());
+    let mut last_stage = "";
     loop {
+        tokio::time::sleep(Duration::from_millis(750)).await;
         if !link.is_present() {
-            for (udid, cancel) in active.drain() {
-                cancel.notify_one();
-                announce_gone(&bcast, &udid);
-            }
             link.wait_until(true).await;
-            continue;
         }
-        tokio::select! {
-            _ = tokio::time::sleep(SCAN_INTERVAL) => {}
-            _ = link.changed().notified() => {}
-        }
-        if !link.is_present() {
-            continue;
-        }
-
-        let devices = match iap2_wired::usbmuxd::devices().await {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
-        let present: HashSet<String> = devices.iter().map(|d| d.udid.clone()).collect();
-        active.retain(|udid, cancel| {
-            if state.take_redo(udid) {
-                return false;
-            }
-            let keep = present.contains(udid);
-            if !keep {
-                println!("[wired] {} unplugged", short(udid));
-                cancel.notify_one();
-                announce_gone(&bcast, udid);
-            }
-            keep
-        });
-
-        for device in devices {
-            let target = std::env::var("MACPLAY_TARGET_USB").unwrap_or_default();
-            if !target.is_empty() && target.replace('-', "") != device.udid.replace('-', "") { continue; }
-
-            if active.contains_key(&device.udid) {
+        let devices = match usbmuxd::devices().await {
+            Ok(devices) => devices,
+            Err(_) => {
+                report_usb_stage(&mut last_stage, "enumeration");
                 continue;
             }
-            let cancel = Arc::new(Notify::new());
-            active.insert(device.udid.clone(), cancel.clone());
-            let ctx = WiredCtx {
-                auth: auth.clone(),
-                identity: identity.clone(),
-                cp: cp.clone(),
-                bcast: bcast.clone(),
-                state: state.clone(),
-            };
-            tokio::spawn(async move {
-                // The phone's own USB network interface (enX), resolved from the UDID.
-                let ncm =
-                    LocalNcm::Bridged(iap2_wired::mac_network::discover(&device.udid).await.ok());
-                match iap2_wired::usbmuxd::open(&device).await {
-                    Ok(stream) => {
-                        println!(
-                            "[wired] {}: usbmuxd carkit up, starting iAP2",
-                            short(&device.udid)
-                        );
-                        run_wired_session(device.udid.clone(), stream, ncm, ctx, cancel).await;
-                    }
-                    Err(e) => eprintln!(
-                        "[wired] {}: usbmuxd carkit failed: {e}",
-                        short(&device.udid)
-                    ),
-                }
-            });
+        };
+        retired.retain(|udid| devices.iter().any(|device| &device.udid == udid));
+        if let Some(serial) = reserved.as_ref() {
+            if devices.iter().any(|device| &device.udid == serial) { continue; }
+            announce_gone(&bcast, serial);
+            println!("{}", serde_json::json!({ "type":"wired-closed", "request":request }));
+            reserved = None;
         }
+        let device = match devices.iter().find(|device| {
+            !retired.contains(&device.udid)
+                && (target.is_empty() || target == normalize_udid(&device.udid))
+        }) {
+            Some(device) => device,
+            None => {
+                if retired.is_empty() {
+                    report_usb_stage(&mut last_stage, "waiting-device");
+                }
+                continue;
+            }
+        };
+        let serial = device.udid.clone();
+        let began = Instant::now();
+        let stop_at = began + Duration::from_secs(35);
+        let cancel = Arc::new(Notify::new());
+
+        // Refresh usbmuxd addresses on every failed attempt. A trust prompt or
+        // USB re-enumeration can replace a device's mux handle without an unplug.
+        let carkit = match timeout_at(stop_at, usbmuxd::open(device)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                let stage = match error.stage {
+                    Stage::Product if error.detail == "USB device is not an iPhone" => {
+                        retired.insert(serial);
+                        continue;
+                    }
+                    Stage::Discovery | Stage::Lockdown | Stage::Product => "enumeration",
+                    Stage::PairRecord | Stage::Session => "trust",
+                    Stage::Carkit | Stage::CarkitTls => "service",
+                };
+                report_usb_stage(&mut last_stage, stage);
+                continue;
+            }
+            Err(_) => {
+                report_usb_stage(&mut last_stage, "service");
+                continue;
+            }
+        };
+        report_usb_stage(&mut last_stage, "network");
+        let network = timeout_at(stop_at, async {
+            loop {
+                if let Ok(ifaces) = iap2_wired::mac_network::ncm_interfaces(&serial).await {
+                    if let Some((iface, address)) = ifaces.into_iter().find_map(|iface| {
+                        net::wlan_link_local(&iface).map(|address| (iface, address))
+                    }) {
+                        break (iface, address);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
+        }).await;
+        let Ok((iface, address)) = network else {
+            retired.insert(serial);
+            report_usb_stage(&mut last_stage, "network-timeout");
+            continue;
+        };
+
+        request += 1;
+        println!("{}", serde_json::json!({
+            "type":"wired-listen", "request":request, "interface":iface,
+            "address":address, "usbUdid":serial, "elapsedMs":began.elapsed().as_millis()
+        }));
+        let ready = timeout(Duration::from_secs(6), async {
+            loop {
+                if *listening.borrow_and_update() == request { return true; }
+                if listening.changed().await.is_err() { return false; }
+            }
+        }).await;
+        if !matches!(ready, Ok(true)) {
+            retired.insert(serial);
+            report_usb_stage(&mut last_stage, "listener");
+            continue;
+        }
+
+        println!("[wired] {}: usbmuxd carkit up, starting iAP2", short(&serial));
+        let ctx = WiredCtx {
+            auth: auth.clone(), identity: identity.clone(), cp: cp.clone(),
+            bcast: bcast.clone(), state: state.clone(),
+        };
+        let disconnected = async {
+            loop {
+                tokio::time::sleep(SCAN_INTERVAL).await;
+                if !link.is_present() { break; }
+                if let Ok(devices) = usbmuxd::devices().await {
+                    if !devices.iter().any(|device| device.udid == serial) { break; }
+                }
+            }
+        };
+        let session = run_wired_session(serial.clone(), carkit, LocalNcm::Bridged(Some(iface)), ctx, cancel.clone());
+        tokio::pin!(session);
+        tokio::select! {
+            _ = &mut session => {
+                retired.insert(serial.clone());
+                reserved = Some(serial.clone());
+            }
+            _ = disconnected => {
+                cancel.notify_one();
+                session.await;
+                announce_gone(&bcast, &serial);
+                println!("{}", serde_json::json!({ "type":"wired-closed", "request":request }));
+            }
+        }
+        last_stage = "";
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn normalize_udid(udid: &str) -> String {
+    udid.replace('-', "").to_ascii_lowercase()
+}
+
+#[cfg(target_os = "macos")]
+fn report_usb_stage(last: &mut &'static str, stage: &'static str) {
+    if *last != stage {
+        *last = stage;
+        println!("{}", serde_json::json!({ "type":"wired-stage", "stage":stage }));
     }
 }
 

@@ -252,6 +252,8 @@ pub fn open_video_receiver(
     plane_id: u32,
     key: Buffer,
     on_config: napi::JsFunction,
+    bind_host: Option<String>,
+    peer_host: Option<String>,
 ) -> napi::Result<u32> {
     let key: [u8; 32] = key
         .as_ref()
@@ -271,6 +273,8 @@ pub fn open_video_receiver(
     let port = screen_recv::open(
         plane_id,
         key,
+        bind_host.as_deref(),
+        peer_host.as_deref(),
         Box::new(move |codec, atom| {
             tsfn.call(
                 (codec as u32, atom),
@@ -307,8 +311,10 @@ pub fn open_audio_receiver(
     latency_ms: u32,
     realtime: bool,
     device: Option<String>,
+    bind_address: Option<String>,
+    peer_address: Option<String>,
     on_started: napi::JsFunction,
-) -> napi::Result<Option<AudioReceiverPorts>> {
+) -> napi::Result<AudioReceiverPorts> {
     let key: [u8; 32] = key
         .as_ref()
         .try_into()
@@ -320,6 +326,17 @@ pub fn open_audio_receiver(
         "pcm-le" => AudioCodec::PcmLe,
         other => return Err(napi::Error::from_reason(format!("unknown audio codec {other}"))),
     };
+    if payload_type > 127 || !(1..=2).contains(&channels) ||
+        !(8000..=48000).contains(&clock_rate) || latency_ms > 60_000 {
+        return Err(napi::Error::from_reason("invalid audio RTP format or latency"));
+    }
+    use livi_audio_stream::socket_address::scoped_address;
+    let parse_address = |address: Option<String>| {
+        address.as_deref().map(|host| scoped_address(host, 0)).transpose()
+            .map_err(|e| napi::Error::from_reason(format!("audio UDP address: {e}")))
+    };
+    let address = parse_address(bind_address)?;
+    let peer = parse_address(peer_address)?;
 
     let tsfn: napi::threadsafe_function::ThreadsafeFunction<
         (u32, u32),
@@ -339,9 +356,11 @@ pub fn open_audio_receiver(
         device,
         label: format!("{codec:?}"),
     };
-    Ok(audio_recv::open(
+    audio_recv::open(
         &cfg,
         key,
+        address,
+        peer,
         Box::new(move |id, first_sample| {
             tsfn.call(
                 (id, first_sample),
@@ -353,7 +372,8 @@ pub fn open_audio_receiver(
         stream_id,
         data_port: u32::from(data_port),
         control_port: u32::from(control_port),
-    }))
+    })
+    .map_err(napi::Error::from_reason)
 }
 
 /// A held session keeps its stream, but its samples stop at the sink.
@@ -388,10 +408,11 @@ pub fn open_mic_uplink(
     sample_rate: u32,
     channels: u32,
     bitrate: u32,
-    frame_ms: u32,
+    samples: u32,
     port: u32,
     phone: String,
     device: Option<String>,
+    bind_address: Option<String>,
 ) -> napi::Result<Option<u32>> {
     let key: [u8; 32] = key
         .as_ref()
@@ -402,17 +423,31 @@ pub fn open_mic_uplink(
         "pcm" => livi_audio_uplink::UplinkCodec::Pcm,
         other => return Err(napi::Error::from_reason(format!("unknown mic codec {other}"))),
     };
+    if payload_type > 127 || !(1..=2).contains(&channels) || !(1..=65535).contains(&port) {
+        return Err(napi::Error::from_reason("invalid microphone RTP format or destination port"));
+    }
+    use livi_audio_stream::socket_address::scoped_address;
+    let mut target = scoped_address(&phone, port as u16)
+        .map_err(|e| napi::Error::from_reason(format!("microphone destination: {e}")))?;
+    let bind = bind_address.as_deref().map(|host| scoped_address(host, 0)).transpose()
+        .map_err(|e| napi::Error::from_reason(format!("microphone source address: {e}")))?;
+    if let (Some(std::net::SocketAddr::V6(local)), std::net::SocketAddr::V6(remote)) =
+        (bind, &mut target) {
+        if remote.ip().is_unicast_link_local() && remote.scope_id() == 0 {
+            remote.set_scope_id(local.scope_id());
+        }
+    }
     Ok(mic_uplink::open(livi_audio_player::uplink::UplinkConfig {
         codec,
         payload_type: payload_type as u8,
         sample_rate,
         channels: channels as u8,
         bitrate,
-        frame_ms,
+        samples,
         key,
         device: device.filter(|d| !d.is_empty()),
-        phone,
-        port: port as u16,
+        target,
+        bind,
         label: String::from("mic"),
     }))
 }
@@ -469,6 +504,11 @@ unsafe extern "C" {
  #[link_name="macplay_take_window_action"]
  fn macplay_window_action() -> i32;
  fn macplay_input(x: *mut f64,y: *mut f64,down: *mut i32) -> i32;
+ fn macplay_set_simulation_settings(enabled: bool, reverse_vertical: bool, reverse_horizontal: bool, back_enabled: bool);
+ fn macplay_set_peripheral_state(ready: bool, epoch: u32, video_press: u32);
+ fn macplay_set_video_input_ready(ready: bool);
+ fn macplay_reject_video_press(press: u32, epoch: u32);
+ fn macplay_take_peripheral_input(kind: *mut i32, value: *mut i32, press: *mut u32, epoch: *mut u32) -> bool;
 }
 #[cfg(target_os="macos")]
 #[napi]
@@ -488,6 +528,41 @@ pub fn macplay_pump_events() -> Vec<f64> {
   while macplay_input(&mut x,&mut y,&mut down)!=0 {out.extend([x,y,down as f64]);}
   out
  }
+}
+
+#[cfg(target_os="macos")]
+#[napi(js_name = "macplaySetSimulationSettings")]
+pub fn set_simulation_settings(enabled: bool, reverse_vertical: bool, reverse_horizontal: bool, back_enabled: bool) {
+ unsafe { macplay_set_simulation_settings(enabled, reverse_vertical, reverse_horizontal, back_enabled); }
+}
+
+#[cfg(target_os="macos")]
+#[napi(js_name = "macplaySetPeripheralState")]
+pub fn set_peripheral_state(ready: bool, epoch: u32, video_press: u32) {
+ unsafe { macplay_set_peripheral_state(ready, epoch, video_press); }
+}
+
+#[cfg(target_os="macos")]
+#[napi(js_name = "macplaySetVideoInputReady")]
+pub fn set_video_input_ready(ready: bool) {
+ unsafe { macplay_set_video_input_ready(ready); }
+}
+
+#[cfg(target_os="macos")]
+#[napi(js_name = "macplayRejectVideoPress")]
+pub fn reject_video_press(press: u32, epoch: u32) {
+ unsafe { macplay_reject_video_press(press, epoch); }
+}
+
+#[cfg(target_os="macos")]
+#[napi]
+pub fn macplay_take_peripheral_events() -> Vec<f64> {
+ let mut events = Vec::new();
+ let (mut kind, mut value, mut press, mut epoch) = (0, 0, 0, 0);
+ while unsafe { macplay_take_peripheral_input(&mut kind, &mut value, &mut press, &mut epoch) } {
+  events.extend([kind as f64, value as f64, press as f64, epoch as f64]);
+ }
+ events
 }
 
 #[cfg(target_os="macos")]

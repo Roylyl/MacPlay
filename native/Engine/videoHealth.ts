@@ -3,7 +3,7 @@ export type VideoHealthSample = {
  receivedFrames:number;decodedFrames:number;errors:number;connected:boolean;
  disconnects:number;lastDisconnectFrames:number;
 }
-export type VideoHealthAction = {rebuild?:string;software?:boolean;requestKey?:boolean;failure?:string}
+export type VideoHealthAction = {rebuild?:string;software?:boolean;requestKey?:boolean;failure?:string;decoderFailure?:boolean}
 
 // Timeouts require actual traffic that has stopped producing decoded frames.
 // A static map or paused stream with no incoming frames is healthy.
@@ -39,13 +39,13 @@ export class VideoHealth {
    if(s.connected&&s.receivedFrames>s.lastDisconnectFrames)this.transportDeadline=undefined;
   }
   this.decoded=s.decodedFrames;
-  if((this.transportDeadline!==undefined&&now>=this.transportDeadline)||
-     (this.recoveryDeadline!==undefined&&now>=this.recoveryDeadline))return this.fail('视频恢复超时');
+  if(this.transportDeadline!==undefined&&now>=this.transportDeadline)return this.fail('视频恢复超时');
+  if(this.recoveryDeadline!==undefined&&now>=this.recoveryDeadline)return this.fail('视频恢复超时',true);
   const error=s.errors>this.errors;this.errors=s.errors;
   const stalled=this.blockedFrames>=3&&now-this.lastOutput>=2500&&now-this.lastInput<=1000;
   if(error||stalled){
    this.retries=this.retries.filter(at=>now-at<60000);
-   if(this.retries.length>=3||this.totalRetries>=6)return this.fail('视频解码恢复失败');
+   if(this.retries.length>=3||this.totalRetries>=6)return this.fail('视频解码恢复失败',true);
    this.retries.push(now);this.totalRetries++;
    this.recoveryDeadline??=now+8000;
    this.awaitingOutput=true;
@@ -54,6 +54,6 @@ export class VideoHealth {
   if(this.awaitingOutput&&now-this.lastKey>=900){action.requestKey=true;this.lastKey=now}
   return action;
  }
- private fail(reason:string):VideoHealthAction {this.failed=true;return {failure:reason}}
+ private fail(reason:string,decoderFailure=false):VideoHealthAction {this.failed=true;return {failure:reason,decoderFailure}}
  get recoveries(){return this.totalRetries}
 }

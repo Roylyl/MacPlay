@@ -27,6 +27,7 @@ export class ControlCipher {
     let off = 0
     while (buf.length - off >= 2) {
       const len = buf.readUInt16LE(off)
+      if (len > MAX_PAYLOAD) throw new Error('Control frame exceeds size limit')
       const frameEnd = off + 2 + len + 16
       if (buf.length < frameEnd) break
       const aad = buf.subarray(off, off + 2)

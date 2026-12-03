@@ -8,7 +8,7 @@ use gstreamer_app as gst_app;
 
 use gst::prelude::*;
 use livi_audio_uplink::{seal_packet, to_wire_pcm, Counters, UplinkCodec, RTP_HEADER_LEN};
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}};
 
 /// What the phone negotiated for its microphone stream.
@@ -19,21 +19,46 @@ pub struct UplinkConfig {
     pub channels: u8,
     /// Opus target bitrate, tiered by sample rate.
     pub bitrate: u32,
-    /// Packet duration, which also sets the timestamp step.
-    pub frame_ms: u32,
+    /// Exact number of samples per channel in a packet and its RTP timestamp step.
+    pub samples: u32,
     pub key: [u8; 32],
     pub device: Option<String>,
     /// Where the sealed packets go.
-    pub phone: String,
-    pub port: u16,
+    pub target: SocketAddr,
+    pub bind: Option<SocketAddr>,
     pub label: String,
 }
 
+const MAX_FRAME_BYTES: usize = 65_507 - RTP_HEADER_LEN - 16 - 8;
+
 impl UplinkConfig {
-    /// Samples one packet carries.
-    pub fn samples_per_packet(&self) -> u32 {
-        (self.sample_rate * self.frame_ms).div_ceil(1000)
+    fn valid(&self) -> bool {
+        if self.target.port() == 0 || self.payload_type > 127 ||
+            !(1..=2).contains(&self.channels) || !(1..=9600).contains(&self.samples) {
+            return false;
+        }
+        match self.codec {
+            UplinkCodec::Opus => {
+                matches!(self.sample_rate, 8_000 | 12_000 | 16_000 | 24_000 | 48_000)
+                    && opus_frame_ms(self.sample_rate, self.samples).is_some()
+                    && (6_000..=510_000).contains(&self.bitrate)
+            }
+            UplinkCodec::Pcm => {
+                matches!(self.sample_rate, 8_000 | 16_000 | 24_000 | 32_000 | 44_100 | 48_000)
+                    && self.frame_bytes() <= MAX_FRAME_BYTES
+            }
+        }
     }
+
+    fn frame_bytes(&self) -> usize {
+        self.samples as usize * usize::from(self.channels) * 2
+    }
+}
+
+fn opus_frame_ms(rate: u32, samples: u32) -> Option<&'static str> {
+    [(25, "2.5"), (50, "5"), (100, "10"), (200, "20"), (400, "40"), (600, "60")]
+        .into_iter()
+        .find_map(|(tenths, text)| (u64::from(samples) * 10_000 == u64::from(rate) * tenths).then_some(text))
 }
 
 pub(crate) const SOURCE_NAME: &str = "audio-source";
@@ -62,7 +87,7 @@ pub fn pipeline_desc(cfg: &UplinkConfig) -> String {
              opusenc bitrate={bitrate} frame-size={frame} ! rtpopuspay ! \
              appsink name=out sync=false",
             bitrate = cfg.bitrate,
-            frame = cfg.frame_ms,
+            frame = opus_frame_ms(rate, cfg.samples).unwrap_or("20"),
         ),
         UplinkCodec::Pcm => format!(
             "{source} ! audioconvert ! audioresample ! \
@@ -77,13 +102,73 @@ pub struct Uplink {
     pipeline: gst::Pipeline,
     generation: Arc<AtomicU64>,
     transition: Arc<Mutex<()>>,
-    state: Arc<Mutex<(Counters, Vec<u8>)>>,
+    state: Arc<Mutex<SendState>>,
+    label: String,
+}
+
+#[derive(Default)]
+struct SendState {
+    counters: Counters,
+    pending: Vec<u8>,
+    packets: u64,
+    rejected: u64,
+    send_errors: u64,
+}
+
+impl SendState {
+    fn send(&mut self, cfg: &UplinkConfig, socket: &UdpSocket, frame: &[u8]) {
+        if frame.is_empty() || frame.len() > MAX_FRAME_BYTES {
+            self.rejected += 1;
+            return;
+        }
+        let Some(packet) =
+            seal_packet(&cfg.key, cfg.payload_type, &mut self.counters, frame, cfg.samples)
+        else {
+            self.rejected += 1;
+            return;
+        };
+        match socket.send(&packet) {
+            Ok(_) => {
+                self.packets += 1;
+                if self.packets == 1 {
+                    eprintln!("[cp_mic:{}] first packet sent bytes={}", cfg.label, packet.len());
+                }
+            }
+            Err(error) => {
+                self.send_errors += 1;
+                if self.send_errors == 1 || self.send_errors % 256 == 0 {
+                    eprintln!("[cp_mic:{}] UDP send error count={} reason={error}", cfg.label, self.send_errors);
+                }
+            }
+        }
+    }
 }
 
 impl Uplink {
     pub fn new(cfg: UplinkConfig) -> Option<Self> {
+        if !cfg.valid() {
+            eprintln!("[cp_mic:{}] invalid negotiated audio parameters", cfg.label);
+            return None;
+        }
+        let bind = cfg.bind.unwrap_or_else(|| if cfg.target.is_ipv4() {
+            SocketAddr::from(([0; 4], 0))
+        } else {
+            SocketAddr::from(([0u16; 8], 0))
+        });
+        let socket = match UdpSocket::bind(bind) {
+            Ok(socket) => socket,
+            Err(error) => {
+                eprintln!("[cp_mic:{}] UDP bind error: {error}", cfg.label);
+                return None;
+            }
+        };
+        if let Err(error) = socket.connect(cfg.target).and_then(|()| socket.set_nonblocking(true)) {
+            eprintln!("[cp_mic:{}] UDP setup error: {error}", cfg.label);
+            return None;
+        }
         super::ensure_init();
 
+        let label = cfg.label.clone();
         let desc = pipeline_desc(&cfg);
         let pipeline = match gst::parse::launch(&desc) {
             Ok(p) => p.downcast::<gst::Pipeline>().ok()?,
@@ -99,11 +184,8 @@ impl Uplink {
         }
 
         let sink = pipeline.by_name("out")?.downcast::<gst_app::AppSink>().ok()?;
-        let socket = UdpSocket::bind("[::]:0").ok()?;
-        let target = format!("{}:{}", cfg.phone, cfg.port);
-        let samples = cfg.samples_per_packet();
-        let frame_bytes = (samples * u32::from(cfg.channels) * 2) as usize;
-        let state = Arc::new(Mutex::new((Counters::default(), Vec::<u8>::new())));
+        let frame_bytes = cfg.frame_bytes();
+        let state = Arc::new(Mutex::new(SendState::default()));
         let capture_state = state.clone();
         let generation = Arc::new(AtomicU64::new(0));
         let transition = Arc::new(Mutex::new(()));
@@ -127,31 +209,20 @@ impl Uplink {
                         return Ok(gst::FlowSuccess::Ok);
                     };
                     if !callback_live.load(Ordering::Acquire){return Err(gst::FlowError::Flushing)}
-                    let (counters, pending) = &mut *guard;
-
                     match cfg.codec {
                         UplinkCodec::Opus => {
-                            let frame = map.get(RTP_HEADER_LEN..).unwrap_or(&map);
-                            if let Some(pkt) =
-                                seal_packet(&cfg.key, cfg.payload_type, counters, frame, samples)
-                            {
-                                let _ = socket.send_to(&pkt, &target);
-                            }
+                            let frame = map.get(RTP_HEADER_LEN..).unwrap_or_default();
+                            guard.send(&cfg, &socket, frame);
                         }
                         UplinkCodec::Pcm => {
-                            pending.extend_from_slice(&map);
-                            while pending.len() >= frame_bytes {
-                                let frame: Vec<u8> = pending.drain(..frame_bytes).collect();
-                                if let Some(pkt) = seal_packet(
-                                    &cfg.key,
-                                    cfg.payload_type,
-                                    counters,
-                                    &to_wire_pcm(&frame),
-                                    samples,
-                                ) {
-                                    let _ = socket.send_to(&pkt, &target);
-                                }
+                            guard.pending.extend_from_slice(&map);
+                            let mut complete = 0;
+                            while complete + frame_bytes <= guard.pending.len() {
+                                let frame = to_wire_pcm(&guard.pending[complete..complete + frame_bytes]);
+                                guard.send(&cfg, &socket, &frame);
+                                complete += frame_bytes;
                             }
+                            guard.pending.drain(..complete);
                         }
                     }
                     Ok(gst::FlowSuccess::Ok)
@@ -164,10 +235,11 @@ impl Uplink {
             let failed=live.clone();
             let error_generation=generation.clone();
             let error_transition=transition.clone();
+            let error_label=label.clone();
             bus.set_sync_handler(move |_,message| {
                 if let gst::MessageView::Error(error)=message.view() {
                     failed.store(false,Ordering::Release);
-                    eprintln!("[cp_mic] capture/encoder failed: {}",error.error());
+                    eprintln!("[cp_mic:{error_label}] capture/encoder failed: {}",error.error());
                     let revision=error_generation.load(Ordering::Acquire);
                     let current=error_generation.clone();
                     let transition=error_transition.clone();
@@ -179,7 +251,7 @@ impl Uplink {
                 gst::BusSyncReply::Drop
             });
         }
-        Some(Self { pipeline,live,generation,transition,state })
+        Some(Self { pipeline,live,generation,transition,state,label })
     }
 
     /// Reopen the capture device without replacing the encrypted RTP sender.
@@ -191,7 +263,7 @@ impl Uplink {
         if self.pipeline.set_state(gst::State::Null).is_err(){return false}
         // An old bus error may have arrived while Null was shutting down.
         self.generation.fetch_add(1,Ordering::AcqRel);
-        if let Ok(mut state)=self.state.lock(){state.1.clear();}
+        if let Ok(mut state)=self.state.lock(){state.pending.clear();}
         let Some(source)=self.pipeline.by_name(SOURCE_NAME) else{return false};
         source.set_property(source_device_property(),device.filter(|d|!d.is_empty()));
         self.live.store(true,Ordering::Release);
@@ -202,7 +274,7 @@ impl Uplink {
         if self.pipeline.set_state(gst::State::Playing).is_err() {
             self.live.store(false,Ordering::Release);
             let _=self.pipeline.set_state(gst::State::Null);
-            eprintln!("[cp_mic] capture could not start");
+            eprintln!("[cp_mic:{}] capture could not start", self.label);
             return false;
         }
         true
@@ -213,6 +285,10 @@ impl Drop for Uplink {
     fn drop(&mut self) {
         self.live.store(false,Ordering::Release);
         let _ = self.pipeline.set_state(gst::State::Null);
+        if let Ok(state) = self.state.lock() {
+            eprintln!("[cp_mic:{}] closed packets={} rejected={} sendErrors={}",
+                self.label, state.packets, state.rejected, state.send_errors);
+        }
     }
 }
 
@@ -372,12 +448,12 @@ mod tests {
             payload_type: 0,
             sample_rate: 48_000,
             channels: 1,
-            bitrate: 0,
-            frame_ms: 20,
+            bitrate: 96_000,
+            samples: 960,
             key: [0; 32],
             device,
-            phone: "127.0.0.1".into(),
-            port: 0,
+            target: SocketAddr::from(([127, 0, 0, 1], 9000)),
+            bind: None,
             label: "test".into(),
         }
     }
@@ -400,5 +476,22 @@ mod tests {
     #[test]
     fn capture_desc_never_carries_the_device_string() {
         desc_carries_no_device(&capture_desc(48_000, 1));
+    }
+
+    #[test]
+    fn packetization_requires_nonzero_exact_samples_and_a_supported_opus_duration() {
+        let mut format = cfg(UplinkCodec::Opus, None);
+        assert!(format.valid());
+        format.samples = 120;
+        assert!(format.valid());
+        assert!(pipeline_desc(&format).contains("frame-size=2.5"));
+        format.samples = 121;
+        assert!(!format.valid());
+        format.codec = UplinkCodec::Pcm;
+        assert!(format.valid());
+        format.samples = 0;
+        assert!(!format.valid());
+        format.samples = u32::MAX;
+        assert!(!format.valid());
     }
 }
